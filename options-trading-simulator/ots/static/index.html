@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Options Trading Simulator</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Options Trading Simulator</h1>
+  <div id="clock" class="clock" hidden>
+    <label>Symbol <select id="symbol"></select></label>
+    <label>Date <input id="date" type="date"></label>
+    <span class="steps"></span>
+  </div>
+</header>
+<nav id="tabs" aria-label="Sections"></nav>
+<main id="main"></main>
+<div id="toast" role="status" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,67 @@
+# Options Trading Simulator
+
+Import historical option chains, paper-trade them day by day, and backtest strategies. It also builds
+implied volatility and dealer gamma exposure from the same data. Everything runs and stays on your computer.
+
+## Start
+
+Needs Python 3.10 or newer.
+
+```bash
+cd options-trading-simulator
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python -m ots
+```
+
+Open http://127.0.0.1:8000. With no data yet, choose **Load sample data** to get a made-up symbol, DEMO.
+
+## Your data
+
+Import on the **Data** tab, or from the command line, which suits many or large files:
+
+```bash
+python -m ots import chains/*.csv --symbol SPY --rate 0.04
+```
+
+Files are CSV, optionally `.gz` or `.zip`. Column names are recognised automatically in three layouts:
+
+| Layout | Needs |
+|---|---|
+| One row per contract | quote date, expiration, strike, call/put, and bid/ask (or mark, or last) |
+| One row per strike | quote date, expiration, strike, and call and put bid/ask columns (`C_BID`, `P_BID`, ...) |
+| OCC symbols | quote date, a contract symbol such as `SPY240216C00470000`, and a price |
+
+- **Open interest** is needed for gamma exposure.
+- **Underlying price** is used if present. Otherwise it is estimated from put-call parity until you import a
+  price file with `date` and `close` columns.
+- **Intraday files** keep the last snapshot of each day.
+- Prices must not be split-adjusted unless strikes are too.
+- SPX and SPXW share strikes on monthly expiries. Import them as separate symbols or one overwrites the other.
+
+If a provider's columns are not recognised, add their names to `ALIASES` or `QUOTE_FIELDS` in `ots/importer.py`.
+
+## How it works
+
+- **Date control:** every screen shows the market as of the date at the top. Step it forward to see positions evolve.
+- **Implied volatility:** Black-Scholes solved from the mid price, using each expiry's parity-implied forward.
+  Your provider's IV is used only where no solution exists. American early exercise is ignored.
+- **Gamma exposure:** gamma x open interest x 100 x spot² x 1%, calls positive and puts negative. This assumes
+  dealers are long calls and short puts, a common convention that the data cannot confirm.
+- **Positions:** fills fall between mid (0) and the far side of the market (1). Expired options settle in cash at
+  intrinsic value. Contracts with no quote on a date are valued with their last known IV and marked `*`.
+- **Backtests:** entries, exits and fills use the same daily snapshot, so a stop can fill past its level. IV rank
+  uses past data only. A trade closes in full when its first leg expires.
+
+Not modelled: margin, early assignment, dividends on shares, interest on cash.
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+Data is stored in `data/simulator.db`; set `OTS_DB` to use another file.
+
+This is a research tool, not investment advice.

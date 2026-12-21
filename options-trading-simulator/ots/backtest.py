@@ -1,0 +1,123 @@
+"""Rule-based backtests on the stored end-of-day chains.
+
+Signals and fills use the same end-of-day snapshot. Exits are checked once per day, so
+a stop can fill beyond its level. Margin, assignment and interest on cash are not modelled.
+"""
+from collections import Counter
+
+import numpy as np
+
+from .analytics import MULTIPLIER, vol_history
+from .market import Market, MarketError, days_between, fill_price
+from .portfolio import fill_legs, option_contracts
+from .strategies import resolve
+
+DEFAULTS = {
+    "dte": 45, "contracts": 1, "every": 5, "max_open": 3, "profit_target": 50, "stop_loss": 200, "exit_dte": 21,
+    "slippage": 0.5, "commission": 0.65, "capital": 100_000, "min_iv_rank": None, "max_iv_rank": None, "gex": "any",
+}
+
+
+def _entry_block(cfg, day):
+    """Reason an entry is filtered out today, or None."""
+    lo, hi = cfg["min_iv_rank"], cfg["max_iv_rank"]
+    if lo is not None or hi is not None:
+        rank = day["iv_rank"]
+        if np.isnan(rank):
+            return "IV rank not available yet"
+        if (lo is not None and rank < lo) or (hi is not None and rank > hi):
+            return "IV rank filter"
+    if cfg["gex"] != "any":
+        if np.isnan(day["net_gex"]):
+            return "No gamma exposure data"
+        if (day["net_gex"] > 0) != (cfg["gex"] == "positive"):
+            return "Gamma regime filter"
+    return None
+
+
+def _exit_reason(cfg, pnl, basis, dte):
+    if dte <= 0:
+        return "expiry"
+    if cfg["profit_target"] and pnl >= basis * cfg["profit_target"] / 100:
+        return "profit target"
+    if cfg["stop_loss"] and pnl <= -basis * cfg["stop_loss"] / 100:
+        return "stop loss"
+    if cfg["exit_dte"] and dte <= cfg["exit_dte"]:
+        return "time exit"
+    return None
+
+
+def run(con, symbol, specs, start=None, end=None, **options):
+    cfg = {**DEFAULTS, **options}
+    market = Market(con, symbol)
+    dates = [d for d in market.dates if (start or "") <= d <= (end or "9999")]
+    if len(dates) < 2:
+        raise MarketError("Not enough days of data in that range.")
+    hist = vol_history(con, symbol).set_index("date")
+    realized, open_trades, trades, equity, skipped = 0.0, [], [], [], Counter()
+    last_entry = None
+
+    for i, date in enumerate(dates):
+        final, still_open, unrealized = i == len(dates) - 1, [], 0.0
+        for tr in open_trades:
+            marks = [market.mark(l, date) for l in tr["legs"]]
+            gross = sum(l["qty"] * MULTIPLIER * (m["price"] - l["price"]) for l, m in zip(tr["legs"], marks))
+            reason = _exit_reason(cfg, gross, tr["basis"], days_between(date, tr["front"]))
+            reason = reason or ("end of test" if final else None)
+            if not reason:
+                unrealized += gross - tr["fees"]
+                still_open.append(tr)
+                continue
+            fills = [fill_price(m, -1 if l["qty"] > 0 else 1, cfg["slippage"]) for l, m in zip(tr["legs"], marks)]
+            live = [l for l, m in zip(tr["legs"], marks) if m["source"] != "settled"]
+            pnl = sum(l["qty"] * MULTIPLIER * (p - l["price"]) for l, p in zip(tr["legs"], fills))
+            pnl -= tr["fees"] + cfg["commission"] * option_contracts(live)
+            realized += pnl
+            trades.append({"entry": tr["entry"], "exit": date, "days": days_between(tr["entry"], date),
+                           "legs": tr["legs"], "cost": tr["cost"], "pnl": pnl, "reason": reason})
+        open_trades = still_open
+
+        due = last_entry is None or i - last_entry >= cfg["every"]
+        if due and not final and len(open_trades) < cfg["max_open"]:
+            block = _entry_block(cfg, hist.loc[date])
+            if block is None:
+                try:
+                    legs = fill_legs(market, date, resolve(market, date, specs, cfg["dte"], cfg["contracts"]),
+                                     cfg["slippage"])
+                except MarketError as e:
+                    block = str(e)
+            if block:
+                skipped[block] += 1
+            else:
+                expiries = [l["expiry"] for l in legs if l["type"] != "S"]
+                if not expiries:
+                    raise MarketError("A strategy needs at least one option leg.")
+                cost = sum(l["qty"] * MULTIPLIER * l["price"] for l in legs)
+                fees = cfg["commission"] * option_contracts(legs)
+                open_trades.append({"entry": date, "legs": legs, "front": min(expiries), "cost": cost,
+                                    "basis": abs(cost), "fees": fees})
+                mids = [market.mark(l, date)["price"] for l in legs]
+                unrealized += sum(l["qty"] * MULTIPLIER * (m - l["price"]) for l, m in zip(legs, mids)) - fees
+                last_entry = i
+        equity.append(cfg["capital"] + realized + unrealized)
+
+    return {"dates": dates, "equity": equity, "trades": trades, "stats": stats(np.array(equity), trades, cfg["capital"]),
+            "skipped": dict(skipped)}
+
+
+def stats(equity, trades, capital):
+    pnl = np.array([t["pnl"] for t in trades])
+    wins, losses = pnl[pnl > 0], pnl[pnl <= 0]
+    curve = np.concatenate([[capital], equity])
+    drawdown = curve - np.maximum.accumulate(curve)
+    daily = np.diff(curve) / capital
+    sd = daily.std(ddof=1)
+    return {
+        "total_pnl": float(equity[-1] - capital), "return_pct": float((equity[-1] / capital - 1) * 100),
+        "trades": len(trades), "win_rate": float(len(wins) / len(pnl) * 100) if len(pnl) else None,
+        "avg_win": float(wins.mean()) if len(wins) else None, "avg_loss": float(losses.mean()) if len(losses) else None,
+        "worst_trade": float(pnl.min()) if len(pnl) else None,
+        "profit_factor": float(wins.sum() / -losses.sum()) if len(losses) and losses.sum() < 0 else None,
+        "max_drawdown": float(drawdown.min()),
+        "sharpe": float(daily.mean() / sd * np.sqrt(252)) if sd > 0 else None,
+    }

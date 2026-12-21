@@ -1,0 +1,241 @@
+"""HTTP API and static UI."""
+import math
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import analytics, backtest, demo, portfolio
+from .db import connect
+from .importer import ImportError_, import_file
+from .market import Market, MarketError, payoff
+from .strategies import TEMPLATES, resolve
+
+
+def clean(x):
+    """Make a value JSON-safe: NaN/inf become null, numpy scalars become Python ones."""
+    if isinstance(x, dict):
+        return {k: clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [clean(v) for v in x]
+    if isinstance(x, np.generic):
+        x = x.item()
+    return None if isinstance(x, float) and not math.isfinite(x) else x
+
+
+class SafeJSON(JSONResponse):
+    def render(self, content):
+        return super().render(clean(content))
+
+
+app = FastAPI(title="Options Trading Simulator", default_response_class=SafeJSON)
+
+
+@app.exception_handler(MarketError)
+@app.exception_handler(ImportError_)
+def user_error(_: Request, exc: Exception):
+    return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+def db():
+    con = connect()
+    try:
+        yield con
+    finally:
+        con.close()
+
+
+class Leg(BaseModel):
+    type: Literal["C", "P", "S"]
+    qty: int = Field(ge=-10_000, le=10_000)
+    expiry: str | None = None
+    strike: float | None = None
+
+
+class Spec(BaseModel):
+    type: Literal["C", "P", "S"]
+    qty: int = Field(ge=-100, le=100)
+    by: Literal["delta", "atm", "leg"] = "atm"
+    value: float = 0
+    dte: float | None = Field(None, gt=0, le=20)
+
+
+class Ticket(BaseModel):
+    symbol: str
+    date: str
+    legs: list[Leg] = Field(min_length=1, max_length=12)
+    slippage: float = Field(0.5, ge=0, le=1)
+    commission: float = Field(0.65, ge=0)
+    name: str = Field("Custom", max_length=80)
+
+
+class Close(BaseModel):
+    date: str
+    slippage: float = Field(0.5, ge=0, le=1)
+    commission: float = Field(0.65, ge=0)
+
+
+class Resolve(BaseModel):
+    symbol: str
+    date: str
+    strategy: str
+    dte: int = Field(45, ge=1, le=1500)
+
+
+class Backtest(BaseModel):
+    symbol: str
+    legs: list[Spec] = Field(min_length=1, max_length=8)
+    start: str | None = None
+    end: str | None = None
+    dte: int = Field(45, ge=1, le=1500)
+    contracts: int = Field(1, ge=1, le=1000)
+    every: int = Field(5, ge=1)
+    max_open: int = Field(3, ge=1, le=100)
+    profit_target: float | None = Field(50, ge=0)
+    stop_loss: float | None = Field(200, ge=0)
+    exit_dte: int | None = Field(21, ge=0)
+    slippage: float = Field(0.5, ge=0, le=1)
+    commission: float = Field(0.65, ge=0)
+    capital: float = Field(100_000, gt=0)
+    min_iv_rank: float | None = Field(None, ge=0, le=100)
+    max_iv_rank: float | None = Field(None, ge=0, le=100)
+    gex: Literal["any", "positive", "negative"] = "any"
+
+
+@app.get("/api/symbols")
+def symbols(con=Depends(db)):
+    out = []
+    for r in con.execute("SELECT symbol, date FROM daily ORDER BY symbol, date"):
+        if not out or out[-1]["symbol"] != r["symbol"]:
+            out.append({"symbol": r["symbol"], "dates": []})
+        out[-1]["dates"].append(r["date"])
+    for s in out:
+        s["quotes"] = con.execute("SELECT COUNT(*) FROM quotes WHERE symbol=?", (s["symbol"],)).fetchone()[0]
+    return out
+
+
+@app.post("/api/import")
+def upload(file: UploadFile = File(...), symbol: str = Form(""), rate: float = Form(0.04), con=Depends(db)):
+    suffix = "".join(Path(file.filename or "data.csv").suffixes[-1:])
+    with tempfile.NamedTemporaryFile(suffix=suffix) as tmp:
+        shutil.copyfileobj(file.file, tmp)
+        tmp.flush()
+        return import_file(con, tmp.name, symbol, rate)
+
+
+@app.post("/api/demo")
+def load_demo(con=Depends(db)):
+    return demo.load(con)
+
+
+@app.delete("/api/symbols/{symbol}")
+def delete_symbol(symbol: str, con=Depends(db)):
+    for table in ("quotes", "underlying", "daily", "positions"):
+        con.execute(f"DELETE FROM {table} WHERE symbol=?", (symbol,))
+    con.commit()
+    return {"ok": True}
+
+
+@app.get("/api/chain")
+def chain(symbol: str, date: str, expiry: str | None = None, con=Depends(db)):
+    market = Market(con, symbol)
+    market.require_date(date)
+    df = market.chain(date)
+    df = df[df["dte"] > 0]
+    expiries = df[["expiry", "dte"]].drop_duplicates().to_dict("records")
+    if expiries and expiry not in [e["expiry"] for e in expiries]:
+        expiry = min(expiries, key=lambda e: abs(e["dte"] - 30))["expiry"]
+    cols = ["strike", "type", "bid", "ask", "mid", "volume", "oi", "iv", "iv_source", "delta", "gamma", "theta", "vega"]
+    rows = df.loc[df["expiry"] == expiry, cols].to_dict("records")
+    return {"spot": market.spots[date], "expiry": expiry, "expiries": expiries, "rows": rows}
+
+
+@app.get("/api/strategies")
+def strategies():
+    return [{"id": k, "name": name, "legs": legs} for k, (name, legs) in TEMPLATES.items()]
+
+
+@app.post("/api/resolve")
+def resolve_strategy(req: Resolve, con=Depends(db)):
+    if req.strategy not in TEMPLATES:
+        raise MarketError("Unknown strategy.")
+    return resolve(Market(con, req.symbol), req.date, TEMPLATES[req.strategy][1], req.dte)
+
+
+def _legs(ticket):
+    for l in ticket.legs:
+        if l.type != "S" and (l.expiry is None or l.strike is None):
+            raise MarketError("Option legs need an expiry and a strike.")
+    return [l.model_dump() for l in ticket.legs]
+
+
+@app.post("/api/payoff")
+def ticket_payoff(t: Ticket, con=Depends(db)):
+    market = Market(con, t.symbol)
+    market.require_date(t.date)
+    legs = portfolio.fill_legs(market, t.date, _legs(t), t.slippage)
+    return {**payoff(market, t.date, legs), "legs": legs}
+
+
+@app.get("/api/positions")
+def positions(symbol: str, date: str, con=Depends(db)):
+    return portfolio.list_positions(con, symbol, date)
+
+
+@app.post("/api/positions")
+def open_position(t: Ticket, con=Depends(db)):
+    return {"id": portfolio.open_position(con, t.symbol, t.name, t.date, _legs(t), t.slippage, t.commission)}
+
+
+@app.post("/api/positions/{pid}/close")
+def close_position(pid: int, req: Close, con=Depends(db)):
+    portfolio.close_position(con, pid, req.date, req.slippage, req.commission)
+    return {"ok": True}
+
+
+@app.delete("/api/positions/{pid}")
+def delete_position(pid: int, con=Depends(db)):
+    con.execute("DELETE FROM positions WHERE id=?", (pid,))
+    con.commit()
+    return {"ok": True}
+
+
+@app.get("/api/positions/{pid}/history")
+def position_history(pid: int, date: str, con=Depends(db)):
+    return portfolio.history(con, pid, date)
+
+
+@app.get("/api/vol")
+def vol(symbol: str, date: str, con=Depends(db)):
+    market = Market(con, symbol)
+    market.require_date(date)
+    spot = market.spots[date]
+    hist = analytics.vol_history(con, symbol, date)
+    now = hist.iloc[-1]
+    return {"spot": spot, "smiles": analytics.smiles(market.chain(date), spot),
+            "now": {k: now[k] for k in ("iv30", "rv20", "iv_rank", "iv_pct", "skew25")},
+            "history": hist[["date", "iv30", "rv20"]].to_numpy().tolist()}
+
+
+@app.get("/api/gex")
+def gex(symbol: str, date: str, max_dte: int | None = None, con=Depends(db)):
+    market = Market(con, symbol)
+    market.require_date(date)
+    hist = con.execute("SELECT date, net_gex FROM daily WHERE symbol=? AND date<=? ORDER BY date", (symbol, date))
+    return {"spot": market.spots[date], "history": [list(r) for r in hist],
+            **analytics.gamma_exposure(market.chain(date), market.spots[date], max_dte)}
+
+
+@app.post("/api/backtest")
+def run_backtest(b: Backtest, con=Depends(db)):
+    opts = b.model_dump(exclude={"symbol", "legs", "start", "end"})
+    return backtest.run(con, b.symbol, [l.model_dump() for l in b.legs], b.start, b.end, **opts)
+
+
+app.mount("/", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="static")
