@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from ots import analytics, backtest, demo, desktop, intraday, margin, portfolio, pricing, providers, ranges, risk
+from ots import analytics, backtest, demo, desktop, events, intraday, margin, portfolio, pricing, providers, ranges, risk
 from ots.db import connect
 from ots.importer import ImportError_, import_file, normalize
 from ots.market import Market, MarketError
@@ -367,6 +367,102 @@ def test_margin_of_a_spread_on_the_risk_graph(con):
     assert naked[0]["margin"] > naked[5]["margin"] > naked[-1]["margin"]  # a fall raises a short put's margin
 
 
+# ---- event calendar
+
+@pytest.fixture()
+def fresh(tmp_path):
+    return connect(tmp_path / "events.db")
+
+
+def test_built_in_dates_are_plausible():
+    for name, dates in (("fomc", events.FOMC), ("cpi", events.CPI), ("jobs", events.JOBS)):
+        assert dates == sorted(set(dates)), name
+        assert all(dt.date.fromisoformat(d).weekday() < 5 for d in dates), name
+        assert events.START <= dates[0] and dates[-1] <= events.END
+    assert all(dt.date.fromisoformat(d).weekday() == 2 for d in events.FOMC)
+    assert len(events.FOMC) == 24
+    opex = {e["date"]: e["name"] for e in events.BUILT_IN if e["kind"] == "opex"}
+    assert len(opex) == 36 and opex["2026-06-18"] == "Quarterly expiration" and "2026-06-19" not in opex
+
+
+def test_events_respect_the_time_of_day(fresh):
+    on = lambda moment: [e["kind"] for e in events.between(fresh, "SPX", moment, "2026-01-28")]
+    assert on("2026-01-28 13:30") == ["fomc"] and on("2026-01-28 14:30") == [] and on("2026-01-28") == []
+    assert events.between(fresh, "SPX", "2026-01-27", "2026-01-28 10:00")[0]["name"] == "Fed decision"
+
+
+def test_dividends_belong_to_their_symbol_and_warn(fresh, monkeypatch):
+    replies = {"dividends": {"results": [{"ex_dividend_date": "2099-03-19", "cash_amount": 1.888834},
+                                         {"ex_dividend_date": "2026-03-20", "cash_amount": None}]},
+               "splits": {"results": [{"execution_date": "2099-01-05", "split_from": 1, "split_to": 4}]},
+               "marketstatus": [{"date": "2099-12-24", "exchange": x, "name": "Christmas", "status": "early-close"}
+                                for x in ("NYSE", "NASDAQ")]}
+    asked = []
+    monkeypatch.setattr(providers, "massive_get", lambda url: asked.append(url) or next(v for k, v in replies.items() if k in url))
+    for _ in range(2):  # a second update replaces the first
+        assert providers.download_events(fresh, "SPY") == 3
+    found = events.between(fresh, "SPY", "2099-01-01", "2099-12-31")
+    assert [e["name"] for e in found] == ["Split 4 for 1", "Ex-dividend, 1.89 a share", "Early close: Christmas"]
+    asked.clear()
+    assert providers.download_events(fresh, "SPX") == 1 and len(asked) == 1  # an index has no dividends
+    assert [e["kind"] for e in events.between(fresh, "SPX", "2099-01-01", "2099-12-31")] == ["early"]
+    leg = lambda type_, qty, expiry: {"type": type_, "qty": qty, "strike": 700.0, "expiry": expiry}
+    warn = lambda *l: len(events.warnings(found, l, "2099-03-01"))
+    assert warn(leg("C", -1, "2099-03-19")) == 1
+    assert warn(leg("C", -1, "2099-03-18"), leg("C", 1, "2099-04-17"), leg("P", -1, "2099-04-17")) == 0
+
+
+def test_event_files(fresh):
+    ics = ("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;TZID=US-Eastern:20270205T083000\r\nSUMMARY:Employment Situ\r\n ation\r\nEND:VEVENT\r\n"
+           "BEGIN:VEVENT\r\nDTSTART:20270309T133000Z\r\nSUMMARY:Employment Situation for February 2027\r\nEND:VEVENT\r\n"
+           "BEGIN:VEVENT\r\nDTSTART:20270210T133000Z\r\nSUMMARY:Real Earnings\r\nEND:VEVENT\r\nEND:VCALENDAR")
+    for _ in range(2):
+        assert events.import_file(fresh, ics) == 2
+    jobs = [(e["date"], e["time"], e["source"]) for e in events.between(fresh, "SPX", "2027-01-01", "2027-04-30") if e["kind"] == "jobs"]
+    assert jobs == [("2027-01-08", "08:30", "BLS"), ("2027-02-05", "08:30", "BLS file"), ("2027-03-09", "08:30", "BLS file"),
+                    ("2027-04-02", "08:30", "BLS")]  # the listed 5 March gave way to the file's 9 March
+    own = "date,name,kind,symbol\n2027-01-28,Apple results,earnings,aapl\n2027-02-01,Vote,,\n"
+    assert events.import_file(fresh, own) == 2 and events.import_file(fresh, own) == 0
+    kinds = lambda s: [e["kind"] for e in events.between(fresh, s, "2027-01-27", "2027-02-01")]
+    assert kinds("AAPL") == ["earnings", "other"] and kinds("SPX") == ["other"]
+    with pytest.raises(MarketError, match="Line 2"):
+        events.import_file(fresh, "date,name\n01/28/2027,x\n")
+
+
+def test_own_events_over_http(dbfile, monkeypatch, con):
+    monkeypatch.setenv("OTS_DB", str(dbfile))
+    c = TestClient(__import__("ots.api", fromlist=["app"]).app)
+    d = Market(con, "DEMO").dates[60]
+    q = {"symbol": "DEMO", "date": d}
+    assert c.post("/api/events", json={"date": d, "name": "Vote", "symbol": "DEMO"}).json() == {"added": 1}
+    own = c.get("/api/events", params=q).json()["own"]  # listed even though it is already past
+    assert [e["name"] for e in own] == ["Vote"]
+    c.delete(f"/api/events/{own[0]['id']}")
+    assert c.get("/api/events", params=q).json()["own"] == []
+
+
+def test_event_days_are_compared_with_the_usual_range(fresh):
+    days = [d.date().isoformat() for d in pd.bdate_range("2025-01-02", "2025-12-31")]
+    ranges.save(fresh, "Z", [(d, 100, 103 if d in events.FOMC else 101, 99, 100) for d in days])
+    got = {m["name"]: m for m in events.moves(fresh, "Z", days[-1])}
+    assert got["Fed decision"]["ratio"] > 1.8 and got["Days without Fed, CPI or jobs"]["ratio"] < 1
+    assert got["Fed decision"]["days"] == sum(d >= days[45] for d in events.FOMC if d < "2026")
+
+
+def test_backtest_avoids_events(con):
+    specs = TEMPLATES["short_put"][1]
+    dates = [d for d in Market(con, "DEMO").dates if d >= events.START]
+    run = lambda **kw: backtest.run(con, "DEMO", specs, start=dates[0], every=1, max_open=100, capital=1e9, **kw)
+    r = run(avoid="fomc", avoid_days=5)
+    entries = [t["entry"] for t in r["trades"]]
+    assert entries and r["skipped"]["Fed decision coming up"]
+    gap = lambda a, b: (dt.date.fromisoformat(b) - dt.date.fromisoformat(a)).days
+    assert not [e for e in entries for f in events.FOMC if 0 < gap(e, f) <= 5]
+    assert len(run()["trades"]) > len(entries)
+    with pytest.raises(MarketError, match="known from"):
+        events.blocker(con, "DEMO", "2024-12-31", "major", 3)
+
+
 # ---- ATR and exposure
 
 def test_atr_counts_gaps_and_ignores_the_future(tmp_path):
@@ -472,7 +568,7 @@ def test_api(dbfile, monkeypatch, con):
     api = TestClient(__import__("ots.api", fromlist=["app"]).app)
     s = api.get("/api/symbols").json()[0]
     q = {"symbol": "DEMO", "date": s["dates"][80]}
-    for path in ("chain", "vol", "gex", "trades", "exposure", "range"):
+    for path in ("chain", "vol", "gex", "trades", "exposure", "range", "events"):
         assert api.get(f"/api/{path}", params=q).status_code == 200, path
     legs = api.post("/api/resolve", json={**q, "strategy": "iron_condor", "dte": 30}).json()
     assert api.post("/api/analyze", json={**q, "legs": legs, "days": 5}).json()["max_loss"] < 0

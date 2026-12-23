@@ -45,6 +45,21 @@ In a backtest, a trade is skipped when the account cannot cover its margin. Resu
 it, and the days the account fell short. No forced sale is simulated. Brokers can set higher requirements and change
 them at any time, so check yours before trading.
 
+## Event calendar
+
+The **Calendar** tab lists Fed decisions, inflation (CPI) and jobs reports, dividends, holidays and expirations. The
+Explorer shows which of them fall before a trade expires and warns about a short call held into an ex-dividend date.
+The volatility and ATR charts mark them, and a backtest can skip entries shortly before one (**Skip entry before**).
+
+- **Fed, CPI, jobs:** dates are built in from 2025 to 2027. Fed dates were read from federalreserve.gov. bls.gov refuses
+  programs, so its dates were taken from search results; four 2027 jobs dates are marked *unconfirmed*. To replace them
+  with the official file, open `bls.gov/schedule/news_release/bls.ics` in a browser and import it on the Calendar tab.
+- **Dividends, splits, holidays:** from Massive, with each download or on request.
+- **Earnings and anything else:** add by hand, or import a CSV with `date`, `name`, `kind` and `symbol`.
+
+Past releases are listed on the day they came out. Some were moved by government shutdowns, so a backtest over late
+2025 and early 2026 can avoid a date that was not yet known then.
+
 ## ATR and exposure maps
 
 - **ATR** tab: the average true range over 45 trading days (adjustable), compared with implied volatility. It lists

@@ -1,6 +1,7 @@
 import { h, num, pct, usd, compact, signClass, tile, table, chart, heatmap } from "./ui.js";
 import { explorerTab } from "./explorer.js";
 import { rangeTab } from "./range.js";
+import { calendarTab, chartMarks, LEGEND } from "./calendar.js";
 import { columns, grid, START_VIEW } from "./map3d.js";
 
 const $ = id => document.getElementById(id);
@@ -176,7 +177,7 @@ const interp = (x, xs, ys) => {
   return ys[i - 1] + (x - xs[i - 1]) / (xs[i] - xs[i - 1]) * (ys[i] - ys[i - 1]);
 };
 async function volTab() {
-  const v = await api("vol", here());
+  const v = await api("vol", here()), marks = await chartMarks(api, here, v.history[0][0]);
   if (!v.smiles.length) return [card("Implied volatility", null, h("div", { class: "empty" }, "No implied volatilities could be solved on this date."))];
   const has = new Set(v.smiles.map(q => q.expiry));
   let chosen = state.smiles.filter(e => has.has(e));
@@ -195,7 +196,7 @@ async function volTab() {
         chart({ xname: "Strike", yfmt: x => pct(x), refs: [{ x: v.spot, label: `Spot ${num(v.spot)}` }], series: picked.map((q, i) => ({ name: `${q.expiry} (${q.dte}d)`, color: COLORS[i], points: q.strikes.map((k, j) => [k, q.ivs[j]]) })) })),
       card("Term structure", "At-the-money IV by days to expiry.", chart({ xname: "Days", yfmt: x => pct(x), series: [{ name: "ATM IV", color: COLORS[0], points: v.smiles.map(q => [q.dte, q.atm_iv]) }] }))),
     card("Surface", "IV by expiry and strike as a percentage of spot.", heatmap(mny.map(m => m + "%"), v.smiles.map(q => ({ name: `${q.expiry} (${q.dte}d)`, values: mny.map(m => interp(m / 100 * v.spot, q.strikes, q.ivs)) })), x => pct(x))),
-    card("Implied vs realised", "30-day implied and trailing 20-day realised volatility.", chart({ dates: true, yfmt: x => pct(x), series: [
+    card("Implied vs realised", "30-day implied and trailing 20-day realised volatility. " + LEGEND, chart({ dates: true, marks, yfmt: x => pct(x), series: [
       { name: "30-day IV", color: COLORS[0], points: v.history.map(r => [r[0], r[1]]) }, { name: "20-day realised", color: COLORS[1], points: v.history.map(r => [r[0], r[2]]) }] })),
   ];
 }
@@ -245,7 +246,7 @@ async function gammaTab() {
 
 const copyLegs = id => structuredClone(state.strategies.find(t => t.id === id).legs);
 async function backtestTab() {
-  const b = state.bt ??= { strategy: "bull_put_spread", legs: copyLegs("bull_put_spread"), start: null, end: null, dte: 45, contracts: 1, every: 5, max_open: 3, profit_target: 50, stop_loss: 200, exit_dte: 21, capital: 100000, margin: "regt", min_iv_rank: null, max_iv_rank: null, gex: "any" };
+  const b = state.bt ??= { strategy: "bull_put_spread", legs: copyLegs("bull_put_spread"), start: null, end: null, dte: 45, contracts: 1, every: 5, max_open: 3, profit_target: 50, stop_loss: 200, exit_dte: 21, capital: 100000, margin: "regt", avoid: "none", avoid_days: 3, min_iv_rank: null, max_iv_rank: null, gex: "any" };
   b.start ??= dates()[0]; b.end ??= dates().at(-1);
   const n = (label, key, attrs) => field(label, numberInput(b[key], v => b[key] = v, attrs));
   const legRow = (l, i) => [select([["C", "Call"], ["P", "Put"], ["S", "100 shares"]], l.type, v => { l.type = v; if (v !== "S") l.by ??= "atm"; render(); }),
@@ -261,7 +262,7 @@ async function backtestTab() {
     const r = await api("backtest", { method: "POST", body: { ...body, legs: b.legs.map(l => ({ by: "atm", value: 0, ...l })), symbol: state.symbol, slippage: state.slippage, commission: state.commission, margin_rate: marginRate() } });
     const base = state.strategies.find(t => t.id === strategy);
     const edited = JSON.stringify(base.legs) !== JSON.stringify(b.legs);
-    const filters = [b.min_iv_rank != null && `IVR≥${b.min_iv_rank}`, b.max_iv_rank != null && `IVR≤${b.max_iv_rank}`, b.gex !== "any" && `${b.gex} gamma`, b.margin === "portfolio" && "portfolio margin"].filter(Boolean).join(", ");
+    const filters = [b.min_iv_rank != null && `IVR≥${b.min_iv_rank}`, b.max_iv_rank != null && `IVR≤${b.max_iv_rank}`, b.gex !== "any" && `${b.gex} gamma`, b.margin === "portfolio" && "portfolio margin", b.avoid !== "none" && `no ${b.avoid === "major" ? "events" : b.avoid.toUpperCase()} within ${b.avoid_days}d`].filter(Boolean).join(", ");
     const slot = [0, 1, 2, 3].find(i => !state.runs.some(q => q.slot === i)) ?? state.runs[0].slot;
     state.runs = state.runs.filter(q => q.slot !== slot);
     state.runs.push({ ...r, slot, name: `${base.name}${edited ? " (edited)" : ""}, ${b.dte}d${filters ? ", " + filters : ""}` });
@@ -273,7 +274,7 @@ async function backtestTab() {
       n("Days to expiry", "dte", { min: 1 }), n("Contracts", "contracts", { min: 1 }), n("Enter every N days", "every", { min: 1 }), n("Max open", "max_open", { min: 1 }), n("Starting capital", "capital", { min: 1, style: "width:110px" })),
     h("div", { style: "margin:12px 0" }, table(["Leg", "Quantity", "Strike by", "Value", "Expiry ×", ""], b.legs.map(legRow)), h("button", { style: "margin-top:8px", onclick: () => { b.legs.push({ type: "C", qty: 1, by: "delta", value: .3 }); render(); } }, "Add leg")),
     h("div", { class: "row" }, n("Profit target %", "profit_target", { min: 0 }), n("Stop loss %", "stop_loss", { min: 0 }), n("Exit at days left", "exit_dte", { min: 0 }), n("Min IV rank", "min_iv_rank", { min: 0, max: 100 }), n("Max IV rank", "max_iv_rank", { min: 0, max: 100 }),
-      field("Dealer gamma", select([["any", "Any"], ["positive", "Positive only"], ["negative", "Negative only"]], b.gex, v => b.gex = v)), field("Margin rules", select([["regt", "Strategy (Reg T)"], ["portfolio", "Portfolio"]], b.margin, v => b.margin = v)), ...costFields(), h("button", { class: "primary", onclick: run }, "Run backtest")),
+      field("Dealer gamma", select([["any", "Any"], ["positive", "Positive only"], ["negative", "Negative only"]], b.gex, v => b.gex = v)), field("Skip entry before", select([["none", "No filter"], ["major", "Fed, inflation or jobs"], ["fomc", "Fed decision"], ["cpi", "Inflation report"], ["jobs", "Jobs report"]], b.avoid, v => { b.avoid = v; render(); })), b.avoid !== "none" && n("Days before event", "avoid_days", { min: 1, max: 30 }), field("Margin rules", select([["regt", "Strategy (Reg T)"], ["portfolio", "Portfolio"]], b.margin, v => b.margin = v)), ...costFields(), h("button", { class: "primary", onclick: run }, "Run backtest")),
     h("p", { class: "sub", style: "margin:10px 0 0" }, "Profit target and stop are percentages of the premium paid or received at entry. Leave blank to switch off. A trade is skipped when the account cannot cover its margin."))];
   if (!state.runs.length) return out;
   const runs = [...state.runs].sort((x, y) => x.slot - y.slot), last = state.runs.at(-1);
@@ -296,7 +297,7 @@ async function backtestTab() {
 // ---- shell
 
 const ctx = { state, api, act, render, card, field, numberInput, select, toast, here, costFields, marginRate };
-const TABS = { explore: ["Explorer", () => explorerTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], range: ["ATR", () => rangeTab(ctx)], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
+const TABS = { explore: ["Explorer", () => explorerTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], range: ["ATR", () => rangeTab(ctx)], events: ["Calendar", () => calendarTab(ctx)], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
 function go(tab) { state.tab = tab; render(); }
 function syncClock() {
   const now = times(day());

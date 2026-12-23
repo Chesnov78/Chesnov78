@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import analytics, backtest, demo, margin, portfolio, providers, ranges, risk
+from . import analytics, backtest, demo, events, margin, portfolio, providers, ranges, risk
 from .db import connect
 from .importer import ImportError_, import_file
 from .market import Market, MarketError
@@ -113,6 +113,15 @@ class Backtest(BaseModel):
     gex: Literal["any", "positive", "negative"] = "any"
     margin: Literal["regt", "portfolio"] = "regt"
     margin_rate: float | None = Field(None, ge=0.1, le=1)
+    avoid: Literal["none", "major", "fomc", "cpi", "jobs"] = "none"
+    avoid_days: int = Field(3, ge=1, le=30)
+
+
+class NewEvent(BaseModel):
+    date: dt.date
+    kind: Literal["earnings", "other"] = "other"
+    name: str = Field("", max_length=80)
+    symbol: str | None = None
 
 
 class Download(BaseModel):
@@ -141,6 +150,11 @@ def _download(req):
             JOB["result"] = run(
                 con, req.symbol, req.start, req.end or dt.date.today(), max_dte=req.max_dte, rate=req.rate,
                 progress=lambda i, n, d: JOB.update(done=i, total=n, date=d), cancelled=JOB_CANCEL.is_set, **extra)
+        if providers.configured()["massive"]:
+            try:
+                providers.download_events(con, JOB["result"]["symbol"])
+            except providers.ProviderError as e:
+                JOB["result"]["warnings"].append(f"Dividends and holidays were not updated: {e}")
     except ValueError as e:  # ProviderError and ImportError_ carry user-facing messages
         JOB["error"] = str(e)
     except Exception as e:
@@ -207,7 +221,7 @@ def load_demo(con=Depends(db)):
 @app.delete("/api/symbols/{symbol}")
 def delete_symbol(symbol: str, con=Depends(db)):
     con.execute("DELETE FROM transactions WHERE trade_id IN (SELECT id FROM trades WHERE symbol=?)", (symbol,))
-    for table in ("quotes", "underlying", "daily", "bars", "intraday", "intraday_days", "trades"):
+    for table in ("quotes", "underlying", "daily", "bars", "intraday", "intraday_days", "events", "trades"):
         con.execute(f"DELETE FROM {table} WHERE symbol=?", (symbol,))
     con.commit()
     return {"ok": True}
@@ -259,9 +273,13 @@ def analyze(s: Scenario, con=Depends(db)):
         if trade:
             held, extra = trade["legs"], {"realized": trade["realized"], "fees": trade["fees"]}
     pending = portfolio.fill_legs(market, s.date, _legs(s), s.slippage, {portfolio.key(l) for l in held})
-    return {**risk.analyze(market, s.date, held, pending, commission=s.commission, days=s.days,
+    legs = portfolio.merge([*held, *pending])
+    last = max((l["expiry"] for l in legs if l["type"] != "S"), default=None)
+    ahead = events.between(con, s.symbol, s.date, last) if last else []
+    return {"last_expiry": last, "events": ahead, "event_warnings": events.warnings(ahead, legs, s.date), "events_until": events.END,
+            **risk.analyze(market, s.date, held, pending, commission=s.commission, days=s.days,
                            iv_shift=s.iv_shift, width=s.width, margin_rate=s.margin_rate, **extra), "pending": pending,
-            "margin": margin.position(market, s.date, portfolio.merge([*held, *pending]), s.margin_rate),
+            "margin": margin.position(market, s.date, legs, s.margin_rate),
             "account": margin.position(market, s.date, portfolio.merge([*held, *pending, *others]), s.margin_rate)
             if others else None,
             "margin_rate": s.margin_rate or margin.default_rate(s.symbol), "stress": margin.stress_range(s.symbol)}
@@ -337,6 +355,40 @@ def price_range(symbol: str, date: str, days: int = Query(ranges.DAYS, ge=2, le=
 def load_bars(symbol: str, con=Depends(db)):
     """Fetch the daily highs and lows that ATR needs."""
     return {"days": providers.download_bars(con, symbol)}
+
+
+@app.get("/api/events")
+def list_events(symbol: str, date: str, start: str | None = None, con=Depends(db)):
+    """Events after `date` for the next year, or those from `start` to `date`."""
+    end = (dt.date.fromisoformat(date[:10]) + dt.timedelta(days=366)).isoformat()
+    return {"events": events.between(con, symbol, start or date, date if start else end),
+            "moves": [] if start else events.moves(con, symbol, date), "until": events.END,
+            "own": [dict(r) for r in con.execute("SELECT id, date, name, symbol FROM events WHERE source='Yours' ORDER BY date")],
+            "massive": providers.configured()["massive"], "index": symbol in providers.INDEX,
+            "updated": bool(con.execute("SELECT 1 FROM events WHERE source='Massive' AND (symbol=? OR ?)",
+                                        (symbol, symbol in providers.INDEX)).fetchone())}
+
+
+@app.post("/api/events")
+def add_event(e: NewEvent, con=Depends(db)):
+    return {"added": events.add(con, e.date.isoformat(), e.kind, e.name.strip() or None, e.symbol)}
+
+
+@app.post("/api/events/import")
+def import_events(file: UploadFile = File(...), con=Depends(db)):
+    return {"added": events.import_file(con, file.file.read(5_000_000).decode("utf-8", "replace"))}
+
+
+@app.post("/api/events/update/{symbol}")
+def update_events(symbol: str, con=Depends(db)):
+    return {"added": providers.download_events(con, symbol)}
+
+
+@app.delete("/api/events/{eid}")
+def delete_event(eid: int, con=Depends(db)):
+    con.execute("DELETE FROM events WHERE id=? AND source='Yours'", (eid,))
+    con.commit()
+    return {"ok": True}
 
 
 @app.post("/api/backtest")

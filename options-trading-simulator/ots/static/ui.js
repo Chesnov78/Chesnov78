@@ -58,8 +58,8 @@ function ticks(lo, hi, n) {
 
 /** Line or signed-bar chart with crosshair, keyboard support and a table view.
  * series: [{name, color, points: [[x, y]]}]; dates: true when x is an ISO date, with or without a time.
- * bars: draw the first series as columns, coloured by sign. refs: [{x|y, label}]. */
-export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v => num(v), xname = "Date", refs = [], zero = false, bars = false, height = 270, label = "" }) {
+ * marks: [{date, letter, name}] adds letters under a date chart. bars: draw the first series as columns, coloured by sign. refs: [{x|y, label}]. */
+export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v => num(v), xname = "Date", refs = [], marks = [], zero = false, bars = false, height = 270, label = "" }) {
   const key = x => dates && x.length === 10 ? x + " 16:00" : x;  // a plain date is that day's close
   const xs = [...new Set(series.flatMap(q => q.points.filter(p => p[1] != null).map(p => p[0])))].sort((a, b) => key(a) < key(b) ? -1 : 1);
   if (xs.length < 2) return h("div", { class: "empty" }, "Not enough data to draw this chart.");
@@ -75,6 +75,8 @@ export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v =
   const x0 = X(xs[0]), x1 = X(xs.at(-1));
   const inRange = refs.filter(r => r.x != null && r.x >= x0 && r.x <= x1).sort((a, b) => a.x - b.x);
 
+  const marked = new Map();
+  if (dates) for (const m of marks) if (pos.has(m.date)) marked.set(m.date, [...marked.get(m.date) ?? [], m]);
   const box = h("div", { class: "chart" });
   const tip = h("div", { class: "tip", hidden: true });
   const wrap = h("div", {},
@@ -84,7 +86,7 @@ export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v =
     box, dataTable([xname, ...series.map(q => q.name)], () => xs.map(x => [dates ? x : xfmt(x), ...maps.map(m => yfmt(m.get(x)))])));
 
   function draw(W) {
-    const L = 62, R = 14, T = inRange.length ? 14 + 14 * inRange.length : 10, B = 26, H = height + T;
+    const L = 62, R = 14, T = inRange.length ? 14 + 14 * inRange.length : 10, B = marked.size ? 42 : 26, H = height + T + B - 26;
     const px = x => L + 6 + (X(x) - x0) / (x1 - x0) * (W - L - R - 12);
     const rx = x => L + 6 + (x - x0) / (x1 - x0) * (W - L - R - 12);
     const py = y => T + (hi - y) / (hi - lo) * (H - T - B);
@@ -97,6 +99,11 @@ export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v =
     const xt = dates ? Array.from({ length: Math.min(nx, xs.length) }, (_, i, a) => xs[Math.round(i * (xs.length - 1) / (Math.min(nx, xs.length) - 1))]) : ticks(x0, x1, Math.max(3, nx));
     if (dates && xt.length > 2 && px(xt.at(-1)) - px(xt.at(-2)) < 105) xt.splice(-2, 1);
     xt.forEach((t, i) => svg.append(s("text", { x: px(t), y: H - 7, "text-anchor": dates && i === xt.length - 1 ? "end" : "middle" }, !dates ? xfmt(t) : t.length > 10 ? t.slice(5) : t)));
+    let free = -99;  // letters that would overlap are left out; the tooltip still names them
+    for (const x of xs) if (marked.has(x) && px(x) - free >= 9 * marked.get(x).length) {
+      svg.append(s("text", { x: px(x), y: H - 25, "text-anchor": "middle", "font-size": 10, "font-weight": 700 }, marked.get(x).map(m => m.letter).join("")));
+      free = px(x) + 4 * (marked.get(x).length - 1);
+    }
     if (bars) {
       const gap = Math.min(...xs.slice(1).map((x, i) => px(x) - px(xs[i])));
       const w = Math.max(1, Math.min(24, gap - 2));
@@ -125,7 +132,7 @@ export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v =
       cross.setAttribute("x1", pxs[at]); cross.setAttribute("x2", pxs[at]); cross.setAttribute("visibility", "visible");
       tip.hidden = false;
       tip.replaceChildren(h("div", {}, dates ? xs[at] : `${xname} ${xfmt(xs[at])}`), ...series.map((q, j) => maps[j].get(xs[at]) == null ? "" :
-        h("div", {}, h("i", { style: `border-color:${bars ? (maps[j].get(xs[at]) < 0 ? "var(--neg)" : "var(--s1)") : q.color}` }), h("b", {}, yfmt(maps[j].get(xs[at]))), q.name)));
+        h("div", {}, h("i", { style: `border-color:${bars ? (maps[j].get(xs[at]) < 0 ? "var(--neg)" : "var(--s1)") : q.color}` }), h("b", {}, yfmt(maps[j].get(xs[at]))), q.name)), ...(marked.get(xs[at]) ?? []).map(m => h("div", {}, m.name)));
       tip.style.left = pxs[at] > W / 2 ? "auto" : pxs[at] + 12 + "px";
       tip.style.right = pxs[at] > W / 2 ? W - pxs[at] + 12 + "px" : "auto";
     };

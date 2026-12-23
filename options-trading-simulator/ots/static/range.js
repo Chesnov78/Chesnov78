@@ -1,4 +1,5 @@
 // ATR tab: how far the price really moves, against what options charge for it.
+import { chartMarks, LEGEND } from "./calendar.js";
 import { h, num, pct, tile, table, chart } from "./ui.js";
 
 export async function rangeTab({ state, api, act, render, card, field, numberInput, select, toast, here }) {
@@ -9,6 +10,7 @@ export async function rangeTab({ state, api, act, render, card, field, numberInp
     toast(got.days ? `${got.days} days of price history loaded.` : "Price history is already up to date."); await render();
   }) }, r.atr == null ? "Load price history" : "Update price history");
   if (r.atr == null) return [card("Average true range", null, h("p", { class: "sub" }, `ATR over ${state.atrDays} days needs at least ${state.atrDays} daily highs and lows before this date; ${r.bars} are loaded. They come from Theta Data or Massive and take a few seconds.`), h("div", { class: "row" }, period, load))];
+  const marks = await chartMarks(api, here, r.channel[0][0]);
   const gap = r.iv30 == null ? null : (r.iv30 - r.vol) * 100;
   const down = r.levels.filter(l => l.k < 0), up = r.levels.filter(l => l.k > 0);
   const line = f => [...down.map(l => [l.price, l[f] ?? null]), [r.spot, null], ...up.map(l => [l.price, l[f] ?? null])];
@@ -32,7 +34,7 @@ export async function rangeTab({ state, api, act, render, card, field, numberInp
           [`${l.k > 0 ? "+" : "−"}${Math.abs(l.k)} ATR`, num(l.price), pct(l.pct), l.strike == null ? "–" : `${d(l.strike)} ${kind(l)}`, num(l.mid), num(l.delta), pct(l.implied, 0), pct(l.ended, 0), pct(l.touched, 0)]))),
         h("p", { class: "sub", style: "margin:10px 0 0" }, `${r.horizon} sessions to expiry. History uses ${num(r.samples, 0)} overlapping starting days${r.samples ? ` (about ${num(Math.max(1, Math.floor(r.samples / Math.max(r.horizon, 1))), 0)} separate periods)` : ""}, so treat it as a rough guide, not a forecast.`)]
       : h("div", { class: "empty" }, "No unexpired options on this date.")),
-    card("Price channel", `Closing price with its ${r.days}-day average and a band 2 ATR either side.`, chart({ dates: true, height: 300, series: [
+    card("Price channel", `Closing price with its ${r.days}-day average and a band 2 ATR either side. ${LEGEND}`, chart({ dates: true, marks, height: 300, series: [
       { name: "Close", color: "var(--s1)", points: r.channel.map(c => [c[0], c[1]]) }, { name: `${r.days}-day average`, color: "var(--s2)", points: r.channel.map(c => [c[0], c[2]]) },
       { name: "+2 ATR", color: "var(--s3)", points: r.channel.map(c => [c[0], c[3]]) }, { name: "−2 ATR", color: "var(--s4)", points: r.channel.map(c => [c[0], c[4]]) }] })),
   ];

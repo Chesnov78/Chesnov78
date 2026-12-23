@@ -8,7 +8,7 @@ from collections import Counter
 
 import numpy as np
 
-from . import margin
+from . import events, margin
 from .analytics import MULTIPLIER, vol_history
 from .market import Market, MarketError, days_between, fill_price
 from .portfolio import fill_legs, merge, option_contracts
@@ -17,7 +17,7 @@ from .strategies import resolve
 DEFAULTS = {
     "dte": 45, "contracts": 1, "every": 5, "max_open": 3, "profit_target": 50, "stop_loss": 200, "exit_dte": 21,
     "slippage": 0.5, "commission": 0.65, "capital": 100_000, "min_iv_rank": None, "max_iv_rank": None, "gex": "any",
-    "margin": "regt", "margin_rate": None,
+    "margin": "regt", "margin_rate": None, "avoid": "none", "avoid_days": 3,
 }
 
 
@@ -59,6 +59,7 @@ def run(con, symbol, specs, start=None, end=None, **options):
     hist = vol_history(con, symbol).set_index("date")
     realized, open_trades, trades, equity, skipped = 0.0, [], [], [], Counter()
     last_entry, required = None, []
+    event_ahead = events.blocker(con, symbol, dates[0], cfg["avoid"], cfg["avoid_days"])
 
     def requirement(legs, date):
         found = margin.position(market, date, merge(legs), cfg["margin_rate"])[cfg["margin"]]
@@ -90,7 +91,7 @@ def run(con, symbol, specs, start=None, end=None, **options):
 
         due = last_entry is None or i - last_entry >= cfg["every"]
         if due and not final and len(open_trades) < cfg["max_open"]:
-            block = _entry_block(cfg, hist.loc[date])
+            block = _entry_block(cfg, hist.loc[date]) or event_ahead(date)
             if block is None:
                 try:
                     legs = fill_legs(market, date, resolve(market, date, specs, cfg["dte"], cfg["contracts"]),

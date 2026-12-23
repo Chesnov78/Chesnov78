@@ -1,4 +1,5 @@
 // Explorer: one screen to build, test, adjust and replay a trade.
+import { daysTo } from "./calendar.js";
 import { h, num, pct, usd, signClass, tile, table, chart } from "./ui.js";
 
 const COLORS = { expiry: "var(--s1)", today: "var(--s2)", scenario: "var(--s3)" };
@@ -85,7 +86,7 @@ export async function explorerTab(ctx) {
     strikes.length ? chainBox : h("div", { class: "empty" }, "No unexpired options on this date."));
 
   // ---- risk graph: only this part refreshes while a slider moves
-  const tiles = h("div", { class: "tiles" }), marginBox = h("div", {}), graph = h("div", {}), greekBox = h("div", {}), below = h("div", {}), problem = h("div", {});
+  const tiles = h("div", { class: "tiles" }), marginBox = h("div", {}), eventBox = h("div", {}), graph = h("div", {}), greekBox = h("div", {}), below = h("div", {}), problem = h("div", {});
   const daysOut = h("output", {}), shiftOut = h("output", {});
   const daysIn = h("input", { type: "range", min: 0, max: 1, step: 1, "aria-label": "Days forward" });
   const shiftIn = h("input", { type: "range", min: -15, max: 30, step: .5, "aria-label": "Volatility change in points" });
@@ -106,6 +107,9 @@ export async function explorerTab(ctx) {
     tiles.replaceChildren(tile("P&L now", usd(a.pnl), signClass(a.pnl)), ...GREEKS.map(([g, n]) => tile(n, num(a.greeks[g], g === "gamma" ? 2 : 1))),
       tile("Max profit" + est, a.max_profit == null ? "Unlimited" : usd(a.max_profit)), tile("Max loss" + est, a.max_loss == null ? "Unlimited" : usd(a.max_loss)),
       tile("Breakeven" + est, a.breakevens.map(b => num(b)).join(" / ") || "–"), tile("Chance of profit", a.prob == null ? "–" : pct(a.prob, 0)));
+    const major = a.events.filter(e => !["opex", "holiday", "early"].includes(e.kind)), last = a.last_expiry;
+    eventBox.replaceChildren(...(last ? [h("h3", {}, `Events before ${last}`), major.length ? h("div", { class: "events" }, major.map(e => h("span", { class: "chip", title: e.source }, `${e.date.slice(5)} ${e.name} (${daysTo(state.date, e.date) || "today"}${daysTo(state.date, e.date) ? "d" : ""})`))) : h("p", { class: "sub" }, "None on the calendar."),
+      ...a.event_warnings.map(w => h("p", { class: "note" }, w)), last > a.events_until && h("p", { class: "note" }, `Fed, inflation and jobs dates are known only until ${a.events_until}.`)].filter(Boolean) : []));
     const m = a.margin, big = Math.max(m.regt, m.portfolio ?? 0) > 0, move = v => `${v > 0 ? "+" : "−"}${num(Math.abs(v) * 100, 0)}%`;
     marginBox.replaceChildren(...(big ? [h("div", { class: "tiles", style: "margin-bottom:6px" }, tile("Margin (Reg T)", usd(m.regt)), tile("Portfolio margin", m.portfolio == null ? "–" : usd(m.portfolio)),
       tile("Max profit / margin", a.max_profit == null ? "Unlimited" : a.max_profit > 0 && m.regt > 0 ? num(a.max_profit / m.regt * 100, 1) + "%" : "–"),
@@ -128,7 +132,7 @@ export async function explorerTab(ctx) {
   daysIn.addEventListener("input", () => { x.days = +daysIn.value; slide(); });
   shiftIn.addEventListener("input", () => { x.shift = +shiftIn.value; slide(); });
 
-  const risk = card("Risk graph", null, problem, tiles, marginBox, graph,
+  const risk = card("Risk graph", null, problem, tiles, marginBox, graph, eventBox,
     h("div", { class: "sliders" }, h("label", {}, h("span", {}, "Days forward ", daysOut), daysIn), h("label", {}, h("span", {}, "Volatility ", shiftOut), shiftIn),
       field("Price range ±%", numberInput(x.width, v => { x.width = Math.min(90, Math.max(1, v ?? 12)); refresh(); }, { min: 1, max: 90 })),
       h("button", { onclick: () => { x.days = 0; x.shift = 0; shiftIn.value = 0; refresh(); } }, "Reset")),

@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from dotenv import load_dotenv
 
-from . import intraday, ranges
+from . import events, intraday, ranges
 from .importer import import_file
 
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
@@ -78,6 +78,19 @@ def massive_bars(symbol, start, end):
     data = massive_get(f"{MASSIVE}/v2/aggs/ticker/{ticker}/range/1/day/{start}/{end}?adjusted=false&limit=50000")
     return [(dt.datetime.fromtimestamp(r["t"] / 1000, dt.timezone.utc).date().isoformat(),
              *(r.get(x) for x in "ohlc")) for r in data.get("results") or []]
+
+
+def download_events(con, symbol):
+    """Fetch dividends and splits for a stock or fund, and upcoming market holidays. Returns how many were saved."""
+    today = dt.datetime.now(NEW_YORK).date()
+    dividends, splits = [], []
+    if symbol not in INDEX:
+        ticker, since = urllib.parse.quote(symbol), today - dt.timedelta(days=3 * 365)
+        dividends = massive_get(f"{MASSIVE}/v3/reference/dividends?ticker={ticker}&ex_dividend_date.gte={since}&limit=1000")
+        splits = massive_get(f"{MASSIVE}/v3/reference/splits?ticker={ticker}&execution_date.gte={since}&limit=1000")
+        dividends, splits = dividends.get("results") or [], splits.get("results") or []
+    return events.replace_market(con, symbol, dividends, splits, massive_get(f"{MASSIVE}/v1/marketstatus/upcoming"),
+                                 today.isoformat())
 
 
 def massive_intraday(symbol, start, end, minutes):
