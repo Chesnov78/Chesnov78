@@ -26,7 +26,7 @@ export function columns(m, fmt, view) {
   const canvas = h("canvas", { tabindex: 0, role: "img", "aria-label": "Exposure by strike and expiry in 3D. Drag or use the arrow keys to turn it. The map view has the same numbers.", style: "display:block;width:100%;touch-action:pan-y;cursor:grab" });
   const tip = h("div", { class: "tip", hidden: true }), box = h("div", { class: "chart" }, canvas, tip);
   const nx = m.strikes.length, nz = m.expiries.length, max = biggest(m), g = canvas.getContext("2d");
-  const H = 520, TALL = .62, sx = 2 / nx, sz = 1.5 / nz;
+  const H = 520, TALL = .62, WIDE = 1.45, sx = 2 * WIDE / nx, sz = 1.5 / nz;
   let W = 0, tops = [];
 
   function draw() {
@@ -38,19 +38,20 @@ export function columns(m, fmt, view) {
     const depth = (x, z) => x * sy + z * cy;                       // larger is nearer
     const flat = (x, y, z) => [x * cy - z * sy, depth(x, z) * sp - y * cp];
     // Fit the whole block into the canvas, whichever way it is turned, leaving room for the labels.
-    const corners = [-1, 1].flatMap(x => [-.75, .75].flatMap(z => [0, TALL].map(y => flat(x, y, z))));
+    const X = i => -WIDE + i * sx, Z = j => -.75 + j * sz;
+    const corners = [-WIDE, WIDE].flatMap(x => [-.75, .75].map(z => flat(x, 0, z))).concat(
+      m.values.flatMap((row, j) => row.map((v, i) => flat(X(i + .5), Math.abs(v) / max * TALL, Z(j + .5)))));
     const [l, r, t, b] = [Math.min(...corners.map(c => c[0])), Math.max(...corners.map(c => c[0])), Math.min(...corners.map(c => c[1])), Math.max(...corners.map(c => c[1]))];
-    const scale = Math.min((W - 190) / (r - l), (H - 90) / (b - t));
+    const scale = Math.min((W - 190) / (r - l), (H - 76) / (b - t));
     const at = (x, y, z) => { const [u, v] = flat(x, y, z); return [W / 2 + (u - (l + r) / 2) * scale, (H - 30) / 2 + (v - (t + b) / 2) * scale]; };
     const face = (pts, fill, stroke) => {
       g.beginPath(); pts.forEach((p, i) => i ? g.lineTo(...p) : g.moveTo(...p)); g.closePath();
       if (fill) { g.fillStyle = fill; g.fill(); }
       if (stroke) { g.strokeStyle = stroke; g.lineWidth = 1; g.stroke(); }
     };
-    const X = i => -1 + i * sx, Z = j => -.75 + j * sz;
-    const nearZ = cy >= 0 ? .75 : -.75, nearX = sy >= 0 ? 1 : -1;
+    const nearZ = cy >= 0 ? .75 : -.75, nearX = sy >= 0 ? WIDE : -WIDE;
     const floor = () => {
-      face([at(-1, 0, -.75), at(1, 0, -.75), at(1, 0, .75), at(-1, 0, .75)], "rgba(154,167,184,.07)", line);
+      face([at(-WIDE, 0, -.75), at(WIDE, 0, -.75), at(WIDE, 0, .75), at(-WIDE, 0, .75)], "rgba(154,167,184,.07)", line);
       const p = X((m.spot - m.strikes[0]) / m.step + .5);
       g.strokeStyle = "#edf1f7"; g.setLineDash([6, 4]); g.lineWidth = 1.5;
       g.beginPath(); g.moveTo(...at(p, 0, -.75)); g.lineTo(...at(p, 0, .75)); g.stroke(); g.setLineDash([]);
@@ -74,9 +75,9 @@ export function columns(m, fmt, view) {
     m.strikes.forEach((k, i) => { if (i % every === 0) g.fillText(label(k), ...at(X(i + .5), 0, nearZ * out)); });
     const skip = Math.ceil(nz / 8);
     g.textAlign = nearX * cy >= 0 ? "left" : "right";
-    m.expiries.forEach((e, j) => { if (j % skip === 0) g.fillText(`${e.expiry.slice(5)} (${e.dte}d)`, ...at(nearX * 1.05, 0, Z(j + .5))); });
+    m.expiries.forEach((e, j) => { if (j % skip === 0) g.fillText(`${e.expiry.slice(5)} (${e.dte}d)`, ...at(nearX * 1.04, 0, Z(j + .5))); });
     g.fillStyle = "#edf1f7"; g.textAlign = "center";
-    const [px, py] = at(X((m.spot - m.strikes[0]) / m.step + .5), 0, nearZ * 1.2);
+    const [px, py] = at(X((m.spot - m.strikes[0]) / m.step + .5), 0, nearZ * 1.27);
     g.fillText(`Spot ${num(m.spot)}`, px, py);
   }
   const inside = (pts, x, y) => pts.reduce((hit, [ax, ay], i) => {
