@@ -1,9 +1,11 @@
 import { h, num, pct, usd, compact, signClass, tile, table, chart, heatmap } from "./ui.js";
 import { explorerTab } from "./explorer.js";
+import { rangeTab } from "./range.js";
+import { columns, grid, START_VIEW } from "./map3d.js";
 
 const $ = id => document.getElementById(id);
 const state = { symbols: [], symbol: null, date: null, tab: "data", x: null, strategies: [],
-  slippage: 0.5, commission: 0.65, maxDte: "", smiles: [], bt: null, runs: [] };
+  slippage: 0.5, commission: 0.65, maxDte: "", metric: "gamma", flat: false, view: START_VIEW(), atrDays: 45, atrExpiry: null, smiles: [], bt: null, runs: [] };
 const COLORS = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)"];
 
 async function api(path, { method = "GET", body, form, ...query } = {}) {
@@ -79,7 +81,7 @@ $("time").addEventListener("change", e => { state.date = day() + (e.target.value
 $("timesteps").append(...[[-1, "◂", "Previous snapshot"], [1, "▸", "Next snapshot"]].map(([n, t, label]) => h("button", { onclick: () => stepTime(n), "aria-label": label, title: label }, t)));
 $("date").addEventListener("change", e => e.target.value && setDate(e.target.value));
 $("symbol").addEventListener("change", e => {
-  state.symbol = e.target.value; state.x = null; state.runs = []; state.smiles = [];
+  state.symbol = e.target.value; state.x = null; state.runs = []; state.smiles = []; state.atrExpiry = null;
   if (state.bt) state.bt.start = state.bt.end = null;
   if (!exists(state.date)) state.date = dates().includes(day()) ? day() : dates().at(-1);
   render();
@@ -198,8 +200,30 @@ async function volTab() {
 
 // ---- gamma
 
+const METRICS = {
+  gamma: ["Gamma", "How much dealers' delta grows if the price rises 1%.", compact],
+  vanna: ["Vanna", "How much dealers' delta grows if implied volatility rises one point. Matters most when IV jumps or collapses.", compact],
+  charm: ["Charm", "How much dealers' delta changes by this time tomorrow if nothing else moves. Matters most near expiry.", compact],
+  oi: ["Open interest", "Open calls minus open puts, in contracts.", v => num(v, 0)] };
+function exposureCard(first) {
+  const box = h("div", {}), about = h("p", { class: "sub" }), note = h("p", { class: "sub", style: "margin:10px 0 0" });
+  let m = first;
+  const draw = () => {
+    const [, text, fmt] = METRICS[state.metric];
+    about.textContent = text; reset.hidden = state.flat;
+    note.textContent = m.strikes.length ? `Net ${fmt(m.net)}. The picture holds ${pct(m.shown, 0)} of the total; far strikes and later expiries are left out.${state.flat ? "" : " Height is size and colour is sign. Drag to turn it."}` : "";
+    box.replaceChildren(m.strikes.length ? (state.flat ? grid(m, fmt) : columns(m, fmt, state.view)) : h("div", { class: "empty" }, "This needs open interest."));
+  };
+  const reload = act(async () => { m = await api("exposure", { ...here(), metric: state.metric, max_dte: state.maxDte }); draw(); });
+  const look = h("button", { onclick: () => { state.flat = !state.flat; look.textContent = state.flat ? "Show in 3D" : "Show as a map"; draw(); } }, state.flat ? "Show in 3D" : "Show as a map");
+  const reset = h("button", { onclick: () => { Object.assign(state.view, START_VIEW()); draw(); } }, "Reset view");
+  draw();
+  return card("By strike and expiry", null, about, h("div", { class: "row", style: "margin-bottom:10px" },
+    field("Measure", select(Object.entries(METRICS).map(([k, [n]]) => [k, n]), state.metric, v => { state.metric = v; reload(); })), look,
+    reset), box, note);
+}
 async function gammaTab() {
-  const g = await api("gex", { ...here(), max_dte: state.maxDte });
+  const [g, map] = await Promise.all([api("gex", { ...here(), max_dte: state.maxDte }), api("exposure", { ...here(), metric: state.metric, max_dte: state.maxDte })]);
   const filter = card(null, null, h("div", { class: "row" }, field("Expiries included", select([["", "All"], ["7", "Next 7 days"], ["30", "Next 30 days"], ["60", "Next 60 days"]], state.maxDte, v => { state.maxDte = v; render(); }))));
   if (!g.strikes.length) return [filter, card("Gamma exposure", null, h("div", { class: "empty" }, "Gamma exposure needs open interest, and there is none for this selection."))];
   const refs = [{ x: g.spot, label: `Spot ${num(g.spot)}` }, ...(g.flip ? [{ x: g.flip, label: `Gamma flip ${num(g.flip)}` }] : [])];
@@ -209,6 +233,7 @@ async function gammaTab() {
     h("div", { class: "two" },
       card("Net GEX by strike", null, chart({ bars: true, xname: "Strike", yfmt: compact, refs, series: [{ name: "Net GEX", color: COLORS[0], points: g.strikes.map(q => [q.strike, q.net]) }] })),
       card("GEX profile", "Total exposure if spot moved to each price, holding IV fixed.", chart({ xname: "Spot", yfmt: compact, zero: true, refs, series: [{ name: "Net GEX", color: COLORS[0], points: g.profile }] }))),
+    exposureCard(map),
     g.today.length > 1 && card(`Net GEX through ${day()}`, "All expiries, with that morning's open interest.", chart({ dates: true, zero: true, yfmt: compact, height: 200, series: [{ name: "Net GEX", color: COLORS[0], points: g.today }] })),
     card("Net GEX over time", "All expiries.", chart({ dates: true, zero: true, yfmt: compact, series: [{ name: "Net GEX", color: COLORS[0], points: g.history }] })),
   ].filter(Boolean);
@@ -223,8 +248,8 @@ async function backtestTab() {
   const n = (label, key, attrs) => field(label, numberInput(b[key], v => b[key] = v, attrs));
   const legRow = (l, i) => [select([["C", "Call"], ["P", "Put"], ["S", "100 shares"]], l.type, v => { l.type = v; if (v !== "S") l.by ??= "atm"; render(); }),
     numberInput(l.qty, v => l.qty = Math.trunc(v ?? 0), { step: 1, "aria-label": "Quantity" }),
-    l.type === "S" ? "–" : select([["delta", "Delta"], ["atm", "At the money"], ["leg", "Same strike as leg"]], l.by, v => { l.by = v; l.value = v === "delta" ? .3 : 0; render(); }),
-    l.type === "S" || l.by === "atm" ? "–" : l.by === "leg" ? numberInput(l.value + 1, v => l.value = (v ?? 1) - 1, { min: 1, step: 1, "aria-label": "Leg number" }) : numberInput(l.value, v => l.value = v ?? .3, { min: .01, max: .99, step: .01, "aria-label": "Delta" }),
+    l.type === "S" ? "–" : select([["delta", "Delta"], ["atm", "At the money"], ["atr", "ATRs from spot"], ["leg", "Same strike as leg"]], l.by, v => { l.by = v; l.value = v === "delta" ? .3 : v === "atr" ? 3 : 0; render(); }),
+    l.type === "S" || l.by === "atm" ? "–" : l.by === "leg" ? numberInput(l.value + 1, v => l.value = (v ?? 1) - 1, { min: 1, step: 1, "aria-label": "Leg number" }) : l.by === "atr" ? numberInput(l.value, v => l.value = Math.max(.1, v ?? 3), { min: .1, step: .5, "aria-label": "ATRs from spot" }) : numberInput(l.value, v => l.value = v ?? .3, { min: .01, max: .99, step: .01, "aria-label": "Delta" }),
     l.type === "S" ? "–" : numberInput(l.dte ?? 1, v => l.dte = v || 1, { min: .1, step: .5, "aria-label": "Expiry multiple" }),
     h("button", { "aria-label": "Remove leg", onclick: () => { b.legs.splice(i, 1); render(); } }, "✕")];
   const run = act(async () => {
@@ -267,7 +292,7 @@ async function backtestTab() {
 // ---- shell
 
 const ctx = { state, api, act, render, card, field, numberInput, select, toast, here, costFields };
-const TABS = { explore: ["Explorer", () => explorerTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
+const TABS = { explore: ["Explorer", () => explorerTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], range: ["ATR", () => rangeTab(ctx)], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
 function go(tab) { state.tab = tab; render(); }
 function syncClock() {
   const now = times(day());

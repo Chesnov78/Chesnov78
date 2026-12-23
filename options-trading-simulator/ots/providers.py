@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from dotenv import load_dotenv
 
-from . import intraday
+from . import intraday, ranges
 from .importer import import_file
 
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
@@ -70,6 +70,14 @@ def massive_closes(symbol, start, end):
     # and for midnight New York too; converting to New York time would give the day before.
     return {dt.datetime.fromtimestamp(r["t"] / 1000, dt.timezone.utc).date().isoformat(): r["c"]
             for r in data.get("results") or []}
+
+
+def massive_bars(symbol, start, end):
+    """Daily (date, open, high, low, close), not split-adjusted."""
+    ticker = urllib.parse.quote("I:" + INDEX[symbol] if symbol in INDEX else symbol)
+    data = massive_get(f"{MASSIVE}/v2/aggs/ticker/{ticker}/range/1/day/{start}/{end}?adjusted=false&limit=50000")
+    return [(dt.datetime.fromtimestamp(r["t"] / 1000, dt.timezone.utc).date().isoformat(),
+             *(r.get(x) for x in "ohlc")) for r in data.get("results") or []]
 
 
 def massive_intraday(symbol, start, end, minutes):
@@ -156,6 +164,50 @@ def theta_closes(client, symbol, start, end):
             out.update((d, float(c)) for d, c in zip(dates, df["close"]) if c > 0)
         a = b + dt.timedelta(days=1)
     return out
+
+
+def theta_bars(client, symbol, start, end):
+    """Daily (date, open, high, low, close), requested a month at a time."""
+    call = client.index_history_eod if symbol in INDEX else client.stock_history_eod
+    out, a = [], start
+    while a <= end:
+        b = min(a + dt.timedelta(days=27), end)
+        df = _theta(call, symbol=INDEX.get(symbol, symbol), start_date=a, end_date=b)
+        if df is not None and len(df):
+            missing = {"created", "open", "high", "low", "close"} - set(df)
+            if missing:
+                raise ProviderError(f"Theta Data response lacks {', '.join(sorted(missing))}.")
+            out += [(str(r.created)[:10], *(float(v) for v in (r.open, r.high, r.low, r.close)))
+                    for r in df.itertuples()]
+        a = b + dt.timedelta(days=1)
+    return out
+
+
+def download_bars(con, symbol, client=None, years=2):
+    """Fill in daily highs and lows, from Theta Data or else Massive. Returns the number of days saved."""
+    end = last_complete_day()
+    have = con.execute("SELECT MIN(date), MAX(date) FROM bars WHERE symbol=?", (symbol,)).fetchone()
+    first = con.execute("SELECT MIN(date) FROM daily WHERE symbol=?", (symbol,)).fetchone()[0] or end.isoformat()
+    # A year before the first option day where possible, so that ATR works from the start.
+    start = min(dt.date.fromisoformat(first) - dt.timedelta(days=365), end - dt.timedelta(days=365 * years - 2))
+    if have[0] and have[0] <= (dt.date.fromisoformat(first) - dt.timedelta(days=200)).isoformat():
+        start = dt.date.fromisoformat(have[1]) + dt.timedelta(days=1)
+    if start > end:
+        return 0
+    problems = []
+    for source in ("theta", "massive"):
+        if client is None and not configured()[source] or source == "massive" and not configured()["massive"]:
+            continue
+        try:
+            rows = theta_bars(client or theta_client(), symbol, start, end) if source == "theta" else massive_bars(
+                symbol, start, end)
+            if rows:
+                return ranges.save(con, symbol, rows)
+        except ProviderError as e:
+            problems.append(str(e))
+    if problems or not have[0]:
+        raise ProviderError("No daily price history. " + (" ".join(problems) or "Add a Theta Data or Massive key to .env."))
+    return 0
 
 
 def theta_day(client, symbol, day, max_dte=None):
@@ -249,6 +301,10 @@ def download_theta(con, symbol, start, end, max_dte=90, rate=0.04, progress=lamb
     result = {"symbol": symbol, "days": 0, "quotes": 0, "already": len(pd.bdate_range(start, end)) - len(days),
               "warnings": []}
     closes = {}
+    try:
+        download_bars(con, symbol, client)
+    except ProviderError as e:
+        result["warnings"].append(f"ATR is unavailable: {e}")
     if days:
         try:
             closes = theta_closes(client, symbol, days[0], days[-1])

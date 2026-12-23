@@ -76,6 +76,8 @@ export async function explorerTab(ctx) {
     chainBox.scrollTop = keepScroll ?? (r ? r.offsetTop - chainBox.clientHeight / 2 : 0);
     chainBox.addEventListener("scroll", () => x.scroll = [first.expiry, chainBox.scrollTop]);
   }).observe(chainBox);
+  // Distance from the current price in average daily ranges: a scale that compares calm and wild markets.
+  const away = l => l.type === "S" || !first.atr ? "–" : `${num(Math.abs(l.strike - first.spot) / first.atr, 1)} ${l.strike >= first.spot ? "above" : "below"}`;
   const dte = e => first.expiries.find(q => q.expiry === e)?.dte;
   const chain = card("Option chain", "Click a red bid to sell, a green ask to buy.",
     h("div", { class: "row", style: "margin-bottom:8px" }, field("Expiry", select(first.expiries.map(e => [e.expiry, `${e.expiry} (${e.dte}d)`]), first.expiry, v => { x.expiry = v; render(); })),
@@ -142,9 +144,9 @@ export async function explorerTab(ctx) {
     if (!x.pending.length) { pendingBox.replaceChildren(h("p", { class: "sub" }, trade ? "To adjust, click prices in the chain, or use Close and Roll next to a leg. The graph shows the result before you execute." : "Click prices in the chain or load a strategy to start.")); return; }
     const cost = fills?.reduce((a, l) => a + l.qty * l.price * 100, 0);
     pendingBox.replaceChildren(
-      table(["Leg", "Quantity", "Strike", "Expiry", "Fill price", ""], x.pending.map((l, i) => [l.type === "S" ? "Shares ×100" : l.type === "C" ? "Call" : "Put",
+      table(["Leg", "Quantity", "Strike", "ATRs away", "Expiry", "Fill price", ""], x.pending.map((l, i) => [l.type === "S" ? "Shares ×100" : l.type === "C" ? "Call" : "Put",
         numberInput(l.qty, v => { if (v) l.qty = Math.trunc(v); else x.pending.splice(i, 1); render(); }, { step: 1, "aria-label": "Quantity, negative to sell" }),
-        l.type === "S" ? "–" : h("span", { class: "nudge" }, h("button", { "aria-label": "Lower strike", onclick: shiftStrike(l, -1) }, "−"), h("b", {}, strikeText(l.strike)), h("button", { "aria-label": "Higher strike", onclick: shiftStrike(l, 1) }, "+")),
+        l.type === "S" ? "–" : h("span", { class: "nudge" }, h("button", { "aria-label": "Lower strike", onclick: shiftStrike(l, -1) }, "−"), h("b", {}, strikeText(l.strike)), h("button", { "aria-label": "Higher strike", onclick: shiftStrike(l, 1) }, "+")), away(l),
         l.type === "S" ? "–" : select(first.expiries.map(e => [e.expiry, `${e.expiry} (${e.dte}d)`]), l.expiry, v => moveExpiry(l, v)),
         num(fills?.[i]?.price), h("button", { "aria-label": "Remove leg", onclick: () => { x.pending.splice(i, 1); render(); } }, "✕")])),
       h("div", { class: "row", style: "margin-top:10px" }, !trade && field("Trade name", h("input", { value: x.name, maxlength: 80, onchange: e => x.name = e.target.value || "Custom" })),
@@ -164,8 +166,8 @@ export async function explorerTab(ctx) {
     const estimated = trade.legs.some(l => l.source === "model" || l.source === "intrinsic");
     extra.push(card(trade.name, `Opened ${trade.open_date}. ${trade.status === "closed" ? "Closed. " : ""}As of ${state.date}.`,
       h("div", { class: "tiles" }, tile("Total P&L", usd(trade.pnl), signClass(trade.pnl)), tile("Open", usd(trade.unrealized)), tile("Realised", usd(trade.realized)), tile("Commissions", usd(trade.fees, 2))),
-      trade.legs.length > 0 && table(["Leg", "Quantity", "Average price", "Mark", "IV", "Delta", "P&L", ""], trade.legs.map(l => [l.type === "S" ? "Shares ×100" : `${l.expiry} (${dte(l.expiry) ?? "–"}d) ${strikeText(l.strike)} ${l.type === "C" ? "call" : "put"}`,
-        num(l.qty, 0), num(l.price), num(l.mark) + (l.source === "quote" || l.source === "spot" ? "" : " *"), pct(l.iv), num(l.qty * l.delta * 100, 1), h("td", { class: signClass(l.pnl) }, usd(l.pnl)),
+      trade.legs.length > 0 && table(["Leg", "Quantity", "Average price", "Mark", "IV", "Delta", "ATRs away", "P&L", ""], trade.legs.map(l => [l.type === "S" ? "Shares ×100" : `${l.expiry} (${dte(l.expiry) ?? "–"}d) ${strikeText(l.strike)} ${l.type === "C" ? "call" : "put"}`,
+        num(l.qty, 0), num(l.price), num(l.mark) + (l.source === "quote" || l.source === "spot" ? "" : " *"), pct(l.iv), num(l.qty * l.delta * 100, 1), away(l), h("td", { class: signClass(l.pnl) }, usd(l.pnl)),
         h("span", {}, h("button", { onclick: () => add([{ ...l, qty: -l.qty }]) }, "Close"), " ", l.type !== "S" && h("button", { onclick: act(async () => {
           const later = first.expiries.find(e => e.expiry > l.expiry);
           if (!later) throw new Error("There is no later expiry to roll to.");

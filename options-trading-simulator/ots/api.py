@@ -8,12 +8,12 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from fastapi import Depends, FastAPI, File, Form, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import analytics, backtest, demo, portfolio, providers, risk
+from . import analytics, backtest, demo, portfolio, providers, ranges, risk
 from .db import connect
 from .importer import ImportError_, import_file
 from .market import Market, MarketError
@@ -64,7 +64,7 @@ class Leg(BaseModel):
 class Spec(BaseModel):
     type: Literal["C", "P", "S"]
     qty: int = Field(ge=-100, le=100)
-    by: Literal["delta", "atm", "leg"] = "atm"
+    by: Literal["delta", "atm", "atr", "leg"] = "atm"
     value: float = 0
     dte: float | None = Field(None, gt=0, le=20)
 
@@ -204,7 +204,7 @@ def load_demo(con=Depends(db)):
 @app.delete("/api/symbols/{symbol}")
 def delete_symbol(symbol: str, con=Depends(db)):
     con.execute("DELETE FROM transactions WHERE trade_id IN (SELECT id FROM trades WHERE symbol=?)", (symbol,))
-    for table in ("quotes", "underlying", "daily", "intraday", "intraday_days", "trades"):
+    for table in ("quotes", "underlying", "daily", "bars", "intraday", "intraday_days", "trades"):
         con.execute(f"DELETE FROM {table} WHERE symbol=?", (symbol,))
     con.commit()
     return {"ok": True}
@@ -221,7 +221,8 @@ def chain(symbol: str, date: str, expiry: str | None = None, con=Depends(db)):
         expiry = min(expiries, key=lambda e: abs(e["dte"] - 30))["expiry"]
     cols = ["strike", "type", "bid", "ask", "mid", "volume", "oi", "iv", "iv_source", "delta", "gamma", "theta", "vega"]
     rows = df.loc[df["expiry"] == expiry, cols].to_dict("records")
-    return {"spot": market.spots[date], "expiry": expiry, "expiries": expiries, "rows": rows}
+    return {"spot": market.spots[date], "expiry": expiry, "expiries": expiries, "rows": rows,
+            "atr": ranges.atr(con, symbol, date)}
 
 
 @app.get("/api/strategies")
@@ -306,6 +307,27 @@ def gex(symbol: str, date: str, max_dte: int | None = None, con=Depends(db)):
                 "SELECT moment, net_gex FROM intraday WHERE symbol=? AND moment>? AND moment<=? ORDER BY moment",
                 (symbol, date[:10], analytics.order(date)))],
             **analytics.gamma_exposure(market.chain(date), market.spots[date], max_dte)}
+
+
+@app.get("/api/exposure")
+def exposure(symbol: str, date: str, metric: Literal["gamma", "vanna", "charm", "oi"] = "gamma",
+             max_dte: int | None = None, con=Depends(db)):
+    market = Market(con, symbol)
+    market.require_date(date)
+    return {"spot": market.spots[date],
+            **analytics.exposure_map(market.chain(date), market.spots[date], metric, max_dte)}
+
+
+@app.get("/api/range")
+def price_range(symbol: str, date: str, days: int = Query(ranges.DAYS, ge=2, le=252), expiry: str | None = None,
+                con=Depends(db)):
+    return ranges.analyze(Market(con, symbol), date, days, expiry)
+
+
+@app.post("/api/bars/{symbol}")
+def load_bars(symbol: str, con=Depends(db)):
+    """Fetch the daily highs and lows that ATR needs."""
+    return {"days": providers.download_bars(con, symbol)}
 
 
 @app.post("/api/backtest")

@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from ots import analytics, backtest, demo, desktop, intraday, portfolio, pricing, providers, risk
+from ots import analytics, backtest, demo, desktop, intraday, portfolio, pricing, providers, ranges, risk
 from ots.db import connect
 from ots.importer import ImportError_, import_file, normalize
 from ots.market import Market, MarketError
@@ -295,6 +295,104 @@ def test_costs_reduce_pnl_and_filters_block(con):
     assert not none["trades"] and none["skipped"] == {"IV rank not available yet": 40}
 
 
+# ---- ATR and exposure
+
+def test_atr_counts_gaps_and_ignores_the_future(tmp_path):
+    c = connect(tmp_path / "a.db")
+    days = [d.date().isoformat() for d in pd.bdate_range("2026-01-05", periods=5)]
+    assert ranges.save(c, "Z", [(days[0], 10, 11, 9, 10), (days[1], 14, 15, 13, 14), (days[2], 14, 14.5, 13.5, 14),
+                                (days[3], 14, 64, 14, 20), (days[4], 1, 0, 0, 0)]) == 4  # the empty bar is dropped
+    assert ranges.atr(c, "Z", days[2], 3) == pytest.approx((2 + 5 + 1) / 3)  # a gap up from 10 to 15 counts in full
+    assert ranges.atr(c, "Z", days[3] + " 12:00", 3) == ranges.atr(c, "Z", days[2], 3)  # that day's high is unknown
+    assert ranges.atr(c, "Z", days[1], 3) is None
+
+
+def test_atr_history_counts():
+    up = pd.DataFrame({"close": np.arange(100.0, 140), "high": np.arange(100.5, 140), "low": np.arange(99.5, 139),
+                       "tr": 1.0})
+    past, n = ranges.beyond(up, 10, 5, [-1, 4, 5, 6])  # rises exactly one ATR a day
+    assert n == 40 - 5 - 9
+    assert past == {-1: (0, 0), 4: (1, 1), 5: (1, 1), 6: (0, 0)}
+    assert ranges.beyond(up, 10, 60, [1]) == ({}, 0)
+
+
+def test_atr_as_volatility_recovers_the_true_one():
+    rng, sd = np.random.default_rng(3), .16 / np.sqrt(252)
+    paths = np.cumsum(rng.normal(0, sd / np.sqrt(2000), (1500, 2000)), axis=1)
+    atr = (np.maximum(paths.max(axis=1), 0) - np.minimum(paths.min(axis=1), 0)).mean()
+    assert atr / ranges.RANGE_PER_SD * np.sqrt(252) == pytest.approx(.16, rel=.05)
+
+
+@pytest.fixture()
+def with_bars(con, raw):
+    ranges.save(con, "DEMO", demo.bars(raw))
+    yield con
+    con.execute("DELETE FROM bars")
+    con.commit()
+
+
+def test_atr_levels_and_strikes(with_bars):
+    m = Market(with_bars, "DEMO")
+    d = m.dates[100]
+    r = ranges.analyze(m, d)
+    assert r["days"] == 45 and r["last_date"] == d and r["channel"][-1][0] == d
+    for l in r["levels"]:
+        assert l["price"] == pytest.approx(r["spot"] + l["k"] * r["atr"])
+        if l["strike"]:
+            assert abs(l["strike"] - l["price"]) <= r["atr"] / 2 and (l["type"] == "C") == (l["k"] > 0)
+    calls = [l["implied"] for l in r["levels"] if l["k"] > 0 and "implied" in l]
+    assert calls == sorted(calls, reverse=True) and calls[0] < .5
+    legs = resolve(m, d, [{"type": "P", "qty": -1, "by": "atr", "value": 3}, {"type": "C", "qty": -1, "by": "atr", "value": 3}], 30)
+    assert [(l["strike"] - r["spot"]) / r["atr"] for l in legs] == pytest.approx([-3, 3], abs=.5)
+    assert backtest.run(with_bars, "DEMO", [{"type": "P", "qty": -1, "by": "atr", "value": 3}], dte=30)["trades"]
+    with pytest.raises(MarketError, match="ATR needs"):
+        resolve(m, m.dates[10], [{"type": "P", "qty": -1, "by": "atr", "value": 3}], 30)
+
+
+def test_exposure_map(con):
+    m = Market(con, "DEMO")
+    d = m.dates[60]
+    df, spot = m.chain(d), m.spots[d]
+    g = analytics.exposure_map(df, spot)
+    assert g["net"] == pytest.approx(analytics.gamma_exposure(df, spot)["net_gex"])
+    assert np.shape(g["values"]) == (len(g["expiries"]), len(g["strikes"])) and .95 < g["shown"] <= 1
+    assert g["strikes"][0] < spot < g["strikes"][-1]
+    one = df[(df["type"] == "C") & (df["dte"] > 20)].assign(gap=lambda x: (x["strike"] - spot * 1.05).abs()).nsmallest(1, "gap")
+    k, t, r, q, iv, oi = (float(one[c].iloc[0]) for c in ("strike", "t", "r", "q", "iv", "oi"))
+    delta = lambda t, iv: float(pricing.greeks(spot, k, t, r, q, iv, True)["delta"])
+    net = lambda name: analytics.exposure_map(one, spot, name)["net"]
+    assert net("vanna") == pytest.approx((delta(t, iv + .01) - delta(t, iv)) * oi * 100 * spot, rel=.05)
+    assert net("charm") == pytest.approx((delta(t - 1 / 365, iv) - delta(t, iv)) * oi * 100 * spot)
+    assert net("oi") == oi
+    put = analytics.exposure_map(one.assign(type="P", is_call=False), spot)["net"]
+    assert put == pytest.approx(-net("gamma"))
+
+
+def test_bars_come_from_theta_then_massive(tmp_path, monkeypatch):
+    c, asked = connect(tmp_path / "b.db"), []
+    monkeypatch.setattr(providers, "last_complete_day", lambda: dt.date(2026, 12, 22))
+    monkeypatch.setattr(providers, "configured", lambda: {"theta": True, "massive": True})
+
+    class Client:
+        def index_history_eod(self, symbol, start_date, end_date):
+            asked.append((symbol, start_date))
+            return pd.DataFrame({"created": [f"{start_date} 17:15:06-05:00"], "open": [1.], "high": [3.], "low": [1.], "close": [2.]})
+
+        def stock_history_eod(self, **kw):
+            raise RuntimeError("no plan")
+    monkeypatch.setattr(providers, "massive_get", lambda url: {"results": [
+        {"t": dt.datetime(2026, 12, 21, 5, tzinfo=dt.timezone.utc).timestamp() * 1000, "o": 5, "h": 7, "l": 4, "c": 6}]})
+    assert providers.download_bars(c, "SPXW", Client()) == len(asked) > 20 and asked[0][0] == "SPX"
+    assert providers.download_bars(c, "SPY", Client()) == 1
+    assert c.execute("SELECT date, high FROM bars WHERE symbol='SPY'").fetchone()[:] == ("2026-12-21", 7)
+
+
+def test_price_file_with_highs_gives_bars(tmp_path):
+    c = connect(tmp_path / "p.db")
+    import_file(c, csv("date,open,high,low,close\n2026-01-05,1,3,1,2\n"), "Z")
+    assert c.execute("SELECT high, low, close FROM bars").fetchone()[:] == (3, 1, 2)
+
+
 # ---- API
 
 def test_api(dbfile, monkeypatch, con):
@@ -302,7 +400,7 @@ def test_api(dbfile, monkeypatch, con):
     api = TestClient(__import__("ots.api", fromlist=["app"]).app)
     s = api.get("/api/symbols").json()[0]
     q = {"symbol": "DEMO", "date": s["dates"][80]}
-    for path in ("chain", "vol", "gex", "trades"):
+    for path in ("chain", "vol", "gex", "trades", "exposure", "range"):
         assert api.get(f"/api/{path}", params=q).status_code == 200, path
     legs = api.post("/api/resolve", json={**q, "strategy": "iron_condor", "dte": 30}).json()
     assert api.post("/api/analyze", json={**q, "legs": legs, "days": 5}).json()["max_loss"] < 0

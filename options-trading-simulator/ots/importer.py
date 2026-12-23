@@ -124,6 +124,8 @@ def normalize(df, symbol=None):
             raise ImportError_("Could not find strike, expiration and call/put columns (or an OCC contract "
                                "symbol). Columns seen: " + ", ".join(map(str, df.columns)))
         base["spot"] = _num(df, px)
+        for c in ("open", "high", "low"):
+            base[c] = _num(df, columns.get(c))
         return "prices", base
 
     base["spot"] = _num(df, col["spot"])
@@ -183,6 +185,9 @@ def import_file(con, source, symbol=None, rate=0.04, chunksize=200_000, compress
                 px = df[(df["spot"] > 0) & df["date"].notna() & df["symbol"].notna()]
                 con.executemany("INSERT OR REPLACE INTO underlying VALUES (?,?,?,'file')",
                                 _rows(px[["symbol", "date", "spot"]]))
+                full = px[(px["high"] >= px["low"]) & (px["low"] > 0)]  # daily highs and lows allow ATR
+                con.executemany("INSERT OR REPLACE INTO bars VALUES (?,?,?,?,?,?)",
+                                _rows(full[["symbol", "date", "open", "high", "low", "spot"]]))
                 stats["prices"] += len(px)
                 touched |= set(map(tuple, px[["symbol", "date"]].drop_duplicates().to_numpy()))
                 continue

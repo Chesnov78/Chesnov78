@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS daily (
   net_gex REAL, flip REAL, call_wall REAL, put_wall REAL,
   PRIMARY KEY (symbol, date)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS bars (
+  symbol TEXT NOT NULL, date TEXT NOT NULL, open REAL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
+  PRIMARY KEY (symbol, date)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS intraday (
   symbol TEXT NOT NULL, moment TEXT NOT NULL, spot REAL NOT NULL, iv30 REAL, skew25 REAL,
   net_gex REAL, flip REAL, call_wall REAL, put_wall REAL,

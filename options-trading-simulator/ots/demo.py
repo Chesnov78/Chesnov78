@@ -44,9 +44,27 @@ def generate(days=380, end="2026-06-30", seed=7):
     return pd.concat(frames, ignore_index=True)
 
 
+def bars(raw, seed=11):
+    """Made-up daily bars around the closes: a random path through each session, with overnight gaps."""
+    days, rng = raw.drop_duplicates("quote_date"), np.random.default_rng(seed)
+    closes, out, before = days["underlying_price"].to_numpy(float), [], None
+    sd = float(np.std(np.diff(np.log(closes))))
+    for date, close in zip(days["quote_date"], closes):
+        opening = close if before is None else before * np.exp(rng.normal(0, sd * .4))
+        noise = np.cumsum(rng.normal(0, sd * .9 / np.sqrt(78), 78))
+        way = np.linspace(0, 1, 78)
+        path = np.exp(np.log(opening) + way * np.log(close / opening) + noise - way * noise[-1])
+        out.append((date, opening, float(max(path.max(), opening, close)), float(min(path.min(), opening, close)), close))
+        before = close
+    return out
+
+
 def load(con):
     from .importer import import_file
-    buf = io.StringIO()
-    generate().to_csv(buf, index=False)
+    from .ranges import save
+    raw, buf = generate(), io.StringIO()
+    raw.to_csv(buf, index=False)
     buf.seek(0)
-    return import_file(con, buf)
+    result = import_file(con, buf)
+    save(con, SYMBOL, bars(raw))
+    return result

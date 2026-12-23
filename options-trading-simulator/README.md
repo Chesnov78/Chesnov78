@@ -30,6 +30,18 @@ another port). With no data yet, choose **Load sample data** on the Data tab to 
 4. Adjust: **Close** or **Roll** a leg, or click more prices. The graph shows the result before you execute it.
    **Undo last change** takes back the latest execution.
 
+## ATR and exposure maps
+
+- **ATR** tab: the average true range over 45 trading days (adjustable), compared with implied volatility. It lists
+  strikes by their distance in ATRs, with the chance options price in and how often the price really got that far.
+  Backtests can place strikes the same way: set **Strike by** to *ATRs from spot*.
+- **Gamma exposure → By strike and expiry:** a 3D view you can turn, or a flat map with the numbers. It also shows
+  vanna (effect of a one-point rise in IV), charm (effect of one day passing) and open interest.
+
+ATR needs daily highs and lows. They are fetched with each Theta Data download, or with **Load price history** on the
+ATR tab: indexes from Theta Data, stocks from Massive (or Theta Data if your plan has stocks). A price file with
+`date`, `high`, `low` and `close` works too.
+
 ## Theta Data and Massive
 
 1. Copy `.env.example` to `.env` and paste your keys into it. Git ignores `.env`; never commit it.

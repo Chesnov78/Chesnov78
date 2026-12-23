@@ -183,6 +183,61 @@ def vol_history(con, symbol, end=None, window=252, min_obs=60):
     return df
 
 
+# ---- exposure by strike and expiry ---------------------------------------
+
+def _delta(spot, k, t, r, q, iv, is_call):
+    return np.nan_to_num(pricing.greeks(spot, k, np.maximum(t, 1e-9), r, q, iv, is_call)["delta"])
+
+
+def exposure_map(df, spot, metric="gamma", max_dte=None, columns=36, rows=14):
+    """Dealer exposure by expiry and strike band, with the same sign convention as gamma_exposure.
+
+    gamma: delta dollars gained per 1% rise. vanna: per one-point rise in IV. charm: by this time tomorrow.
+    oi: open contracts, calls minus puts.
+    """
+    live = df[(df["t"] > 0) & (df["iv"] > 0) & (df["oi"] > 0)]
+    if max_dte is not None:
+        live = live[live["dte"] <= max_dte]
+    if live.empty:
+        return {"strikes": [], "expiries": [], "values": [], "shown": None}
+    k, t, r, q, iv, oi = (live[c].to_numpy(float) for c in ("strike", "t", "r", "q", "iv", "oi"))
+    call = live["is_call"].to_numpy(bool)
+    signed = oi * np.where(call, 1.0, -1.0)
+    if metric == "gamma":
+        value = pricing.gamma(spot, k, t, r, q, iv) * signed * MULTIPLIER * spot * spot * 0.01
+    elif metric == "vanna":
+        change = (_delta(spot, k, t, r, q, iv + .005, call) - _delta(spot, k, t, r, q, np.maximum(iv - .005, 1e-4), call))
+        value = change / (.01 - np.maximum(.005 - iv + 1e-4, 0)) * .01 * signed * MULTIPLIER * spot
+    elif metric == "charm":
+        value = (_delta(spot, k, t - 1 / 365, r, q, iv, call) - _delta(spot, k, t, r, q, iv, call)) * signed * MULTIPLIER * spot
+    else:
+        value = signed
+    size = np.abs(value)
+    total = size.sum()
+    # Keep the strikes that hold nearly all of the exposure, in even bands.
+    order = np.argsort(k)
+    cum = np.cumsum(size[order]) / (total or 1)
+    lo = max(k[order][np.searchsorted(cum, .01)], spot * .8)
+    hi = min(k[order][min(np.searchsorted(cum, .99), len(k) - 1)], spot * 1.2)
+    lo, hi = min(lo, spot * .98), max(hi, spot * 1.02)
+    raw = (hi - lo) / columns
+    p = 10 ** np.floor(np.log10(raw))
+    step = next(m * p for m in (1, 2, 2.5, 5, 10) if m * p >= raw)
+    gaps = np.diff(np.unique(k))
+    step = max(step, float(np.median(gaps))) if len(gaps) else step
+    first, last = int(np.round(lo / step)), int(np.round(hi / step))
+    band = np.floor(k / step + .5).astype(int) - first
+    names = np.sort(live["expiry"].unique())[:rows]
+    row = np.searchsorted(names, live["expiry"].to_numpy(dtype=str))
+    keep = (row < len(names)) & (band >= 0) & (band <= last - first)
+    grid = np.zeros((len(names), last - first + 1))
+    np.add.at(grid, (row[keep], band[keep]), value[keep])
+    dte = live.drop_duplicates("expiry").set_index("expiry")["dte"]
+    return {"strikes": [float(step * i) for i in range(first, last + 1)], "step": float(step),
+            "expiries": [{"expiry": str(e), "dte": int(dte[e])} for e in names], "values": grid.tolist(),
+            "net": float(value.sum()), "shown": float(size[keep].sum() / total) if total else None}
+
+
 # ---- gamma exposure -----------------------------------------------------
 
 def gamma_exposure(df, spot, max_dte=None, levels=61, width=0.15):

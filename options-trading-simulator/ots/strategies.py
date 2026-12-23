@@ -3,10 +3,12 @@
 Each leg spec has type, qty, and a strike rule:
   delta - strike whose absolute delta is closest to `value` (0.30 = 30 delta)
   atm   - strike closest to spot
+  atr   - strike `value` average true ranges away from spot, on the out-of-the-money side
   leg   - same strike as leg number `value` (0-based)
 `dte` optionally overrides the strategy's target days to expiry, as a multiple of it.
 """
 from .market import MarketError
+from .ranges import require_atr
 
 
 def _d(type_, qty, value, **kw):
@@ -64,6 +66,9 @@ def resolve(market, date, specs, dte, contracts=1):
             distance = (side["delta"].abs() - float(spec["value"])).abs()
         elif spec["by"] == "atm":
             distance = (side["strike"] - spot).abs()
+        elif spec["by"] == "atr":
+            away = float(spec["value"]) * require_atr(market.con, market.symbol, date)
+            distance = (side["strike"] - (spot + away if spec["type"] == "C" else spot - away)).abs()
         else:
             i = int(spec["value"])
             if not 0 <= i < len(legs) or legs[i]["type"] == "S":
@@ -74,6 +79,8 @@ def resolve(market, date, specs, dte, contracts=1):
         row = side.loc[distance.idxmin()]
         if spec["by"] == "delta" and distance.min() > max(0.05, 0.4 * float(spec["value"])):
             raise MarketError("No strike near the target delta")
+        if spec["by"] == "atr" and distance.min() > 0.5 * away / max(float(spec["value"]), 1e-9):
+            raise MarketError("No strike near the target ATR distance")
         legs.append({"type": spec["type"], "qty": qty, "expiry": row["expiry"], "strike": float(row["strike"])})
     keys = [(l["type"], l["expiry"], l["strike"]) for l in legs]
     if len(set(keys)) < len(keys):
