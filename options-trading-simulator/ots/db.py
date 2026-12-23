@@ -56,7 +56,10 @@ def _migrate_positions(con):
                             "VALUES (?,?,?,?,?,?,?,?,?)", (tid_, batch, date, l["type"], l["expiry"], l["strike"],
                                                            qty, px, 0.0 if batch in seen else fee))
                 seen.add(batch)
-        con.execute("ALTER TABLE positions RENAME TO positions_v1")
+        # Copy rather than rename: an old version still running can create the table again.
+        con.execute("CREATE TABLE IF NOT EXISTS positions_v1 AS SELECT * FROM positions WHERE 0")
+        con.execute("INSERT INTO positions_v1 SELECT * FROM positions")
+        con.execute("DROP TABLE positions")
         con.commit()
     except BaseException:
         con.rollback()

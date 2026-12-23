@@ -237,7 +237,12 @@ def test_first_version_positions_are_migrated(tmp_path):
         c = connect(tmp_path / "x.db")
     assert [(t["qty"], t["price"], t["fee"]) for t in portfolio.transactions(c, 2)] == [(1, 5, .65), (-1, 7, .65)]
     assert len(portfolio.transactions(c, 1)) == 1
-    assert c.execute("SELECT COUNT(*) FROM positions_v1").fetchone()[0] == 2
+    # An old version running alongside creates its table again and adds a position.
+    c.execute("CREATE TABLE positions AS SELECT * FROM positions_v1 WHERE id=1")
+    c.commit()
+    c = connect(tmp_path / "x.db")
+    assert c.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 3
+    assert c.execute("SELECT COUNT(*) FROM positions_v1").fetchone()[0] == 3
 
 
 def test_mac_app_bundle(tmp_path):
