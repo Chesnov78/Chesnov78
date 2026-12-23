@@ -81,6 +81,44 @@ const stepTime = n => {
   const to = all[all.indexOf(state.date) + n];
   if (to) { state.date = to; render(); }
 };
+
+// ---- play: walk forward until stopped, so that a position can be adjusted on the way
+
+let playing = null;
+function pause(message) {
+  if (!playing) return;
+  playing = null; $("play").textContent = "▶ Play"; $("play").classList.add("primary");
+  if (message) toast(message);
+}
+const nextMoment = () => {
+  const all = $("unit").value === "time" ? dates().flatMap(d => [...times(d).map(t => `${d} ${t}`), d]) : dates();
+  return $("unit").value === "time" ? all[all.indexOf(state.date) + 1] : all[all.indexOf(day()) + (state.date.length > 10 ? 0 : 1)];
+};
+async function play() {
+  if (playing) return pause();
+  if (state.x?.pending.length) return toast(state.x.trade ? "Execute or discard the adjustment first, then press Play." : "Open the trade first, then press Play.");
+  const run = playing = {};
+  $("play").textContent = "❚❚ Pause"; $("play").classList.remove("primary");
+  if (state.tab !== "explore") { state.tab = "explore"; await render(); }
+  for (let moved = false; playing === run; moved = true) {
+    const to = nextMoment(), open = state.x?.live;
+    if (!to) return pause("This is the last loaded date. Download more history on the Data tab to play on.");
+    if (moved && open?.closed) return pause("The trade is finished.");
+    // The last chance to act on a contract is the stop before it settles.
+    if (moved && open?.front && (to + " 16:00").slice(0, 16) >= open.front + " 16:00") return pause(`Paused: contracts of ${open.front} settle at the next step. Close or roll them now, or press Play to let them expire.`);
+    const started = Date.now();
+    state.date = to;
+    await render();
+    await new Promise(r => setTimeout(r, Math.max(50, +$("pace").value - (Date.now() - started))));
+  }
+}
+$("play").addEventListener("click", () => play().catch(e => pause(e.message)));
+// Touching anything on the page means it is time to act.
+document.addEventListener("pointerdown", e => { if (playing && e.target.closest("button, input, select") && !e.target.closest(".player")) pause(); }, true);
+document.addEventListener("keydown", e => {
+  if (e.key !== " " || !state.symbol || e.target.closest("input, select, textarea, button, summary")) return;
+  e.preventDefault(); $("play").click();
+});
 $("time").addEventListener("change", e => { state.date = day() + (e.target.value ? " " + e.target.value : ""); render(); });
 $("timesteps").append(...[[-1, "◂", "Previous snapshot"], [1, "▸", "Next snapshot"]].map(([n, t, label]) => h("button", { onclick: () => stepTime(n), "aria-label": label, title: label }, t)));
 $("date").addEventListener("change", e => e.target.value && setDate(e.target.value));
@@ -299,12 +337,13 @@ async function backtestTab() {
 
 const ctx = { state, api, act, render, card, field, numberInput, select, toast, here, costFields, marginRate };
 const TABS = { explore: ["Explorer", () => explorerTab(ctx)], portfolio: ["Portfolio", () => portfolioTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], range: ["ATR", () => rangeTab(ctx)], events: ["Calendar", () => calendarTab(ctx)], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
-function go(tab) { state.tab = tab; render(); }
+function go(tab) { pause(); state.tab = tab; render(); }
 function syncClock() {
   const now = times(day());
   $("time").replaceChildren(...now.map(t => h("option", { value: t }, t)), h("option", { value: "" }, "Close"));
   $("time").value = state.date?.slice(11) ?? "";
-  $("timebox").hidden = !now.length; $("timesteps").hidden = !dates().some(d => times(d).length);
+  $("timebox").hidden = !now.length; $("timesteps").hidden = $("unit").hidden = !dates().some(d => times(d).length);
+  if ($("unit").hidden) $("unit").value = "day";
   $("date").value = day() ?? ""; $("date").min = dates()[0] ?? ""; $("date").max = dates().at(-1) ?? "";
   $("tabs").replaceChildren(...Object.entries(TABS).map(([id, [name]]) => h("button", { "aria-current": id === state.tab && "page", disabled: id !== "data" && !state.symbol, onclick: () => go(id) }, name)));
 }
@@ -313,10 +352,17 @@ async function render() {
   const mine = ++turn;
   if (!state.symbol) state.tab = "data";
   syncClock();
-  $("main").classList.add("busy");
+  if (!playing) $("main").classList.add("busy");
   try {
     const kids = await TABS[state.tab][1]();
-    if (mine === turn) $("main").replaceChildren(...kids);
+    if (mine === turn) {
+      // Charts are drawn after they are on the page; hold the height so that the page does not jump meanwhile.
+      const main = $("main"), y = scrollY;
+      main.style.minHeight = main.offsetHeight + "px";
+      main.replaceChildren(...kids);
+      scrollTo(0, y);
+      requestAnimationFrame(() => requestAnimationFrame(() => main.style.minHeight = ""));
+    }
   } catch (e) { if (mine === turn) { $("main").replaceChildren(card("Something went wrong", null, h("p", {}, e.message))); } }
   finally { if (mine === turn) $("main").classList.remove("busy"); }
 }

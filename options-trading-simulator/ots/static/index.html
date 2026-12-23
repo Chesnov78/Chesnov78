@@ -16,6 +16,11 @@
     <span class="steps"></span>
     <label id="timebox" hidden>Time <select id="time"></select></label>
     <span id="timesteps" class="steps" hidden></span>
+    <span class="steps player">
+      <button id="play" class="primary" title="Space bar">▶ Play</button>
+      <select id="pace" aria-label="Playing speed"><option value="2500">Slow</option><option value="1200" selected>Normal</option><option value="300">Fast</option></select>
+      <select id="unit" aria-label="Playing step" hidden><option value="day">By day</option><option value="time">By snapshot</option></select>
+    </span>
   </div>
 </header>
 <nav id="tabs" aria-label="Sections"></nav>

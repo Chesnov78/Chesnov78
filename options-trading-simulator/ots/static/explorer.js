@@ -19,6 +19,8 @@ export async function explorerTab(ctx) {
   x.expiry = first.expiry;
   const trade = trades.find(t => t.id === x.trade) ?? null;
   if (!trade) x.trade = null;
+  // What Play needs to know to stop in time.
+  x.live = trade && { closed: trade.status === "closed", front: trade.legs.map(l => l.expiry).filter(Boolean).sort()[0] };
   const live = new Set(first.expiries.map(e => e.expiry));
   x.pending = x.pending.filter(l => l.type === "S" || live.has(l.expiry));
 
@@ -162,33 +164,42 @@ export async function explorerTab(ctx) {
         ...ctx.costFields(), h("button", { onclick: () => { x.pending = []; render(); } }, "Discard"),
         h("button", { class: "primary", disabled: !fills, onclick: act(async () => {
           const r = await api("trades", { method: "POST", body: { ...here(), trade_id: x.trade, name: x.name, legs: x.pending, slippage: state.slippage, commission: state.commission } });
-          x.trade = r.id; x.pending = []; x.name = "Custom"; toast(trade ? "Trade adjusted." : "Trade opened."); await render();
+          x.trade = r.id; x.pending = []; x.name = "Custom"; toast(trade ? "Adjustment executed. Press Play to go on." : "Trade opened. Press Play to move forward."); await render();
         }) }, trade ? "Execute adjustment" : "Open trade"),
         cost != null && h("span", { class: "sub", style: "margin:0 0 6px" }, `${cost < 0 ? "Credit" : "Debit"} ${usd(Math.abs(cost), 2)}`)));
   }
   const ticket = card(trade ? "Adjustment" : "New trade", null, pendingBox);
 
-  // ---- the open trade
-  const extra = [];
+  // ---- the open trade: result so far, legs, and what was done when
+  const top = [], log = [];
   if (trade) {
     const hist = await api(`trades/${trade.id}/history`, { date: state.date });
     const estimated = trade.legs.some(l => l.source === "model" || l.source === "intrinsic");
-    extra.push(card(trade.name, `Opened ${trade.open_date}. ${trade.status === "closed" ? "Closed. " : ""}As of ${state.date}.`,
-      h("div", { class: "tiles" }, tile("Total P&L", usd(trade.pnl), signClass(trade.pnl)), tile("Open", usd(trade.unrealized)), tile("Realised", usd(trade.realized)), tile("Commissions", usd(trade.fees, 2))),
-      trade.legs.length > 0 && table(["Leg", "Quantity", "Average price", "Mark", "IV", "Delta", "ATRs away", "P&L", ""], trade.legs.map(l => [l.type === "S" ? "Shares ×100" : `${l.expiry} (${dte(l.expiry) ?? "–"}d) ${strikeText(l.strike)} ${l.type === "C" ? "call" : "put"}`,
-        num(l.qty, 0), num(l.price), num(l.mark) + (l.source === "quote" || l.source === "spot" ? "" : " *"), pct(l.iv), num(l.qty * l.delta * 100, 1), away(l), h("td", { class: signClass(l.pnl) }, usd(l.pnl)),
+    const at = new Map(hist), before = hist.at(-2)?.[1], step = before == null ? null : trade.pnl - before;
+    const batches = [...new Set(trade.transactions.map(q => q.batch))].map(b => trade.transactions.filter(q => q.batch === b));
+    const title = i => i ? `Adjustment ${i}` : "Opened";
+    top.push(card(trade.name, `Opened ${trade.open_date}, ${daysTo(trade.open_date, state.date)} days ago. ${trade.status === "closed" ? "Finished." : x.live.front ? `Next expiry ${x.live.front}, in ${daysTo(state.date, x.live.front)} days.` : ""}`,
+      h("div", { class: "tiles" }, tile("Total P&L", usd(trade.pnl), signClass(trade.pnl)), tile("Last step", step == null ? "–" : usd(step), signClass(step ?? 0)), tile("Realised", usd(trade.realized), signClass(trade.realized)), tile("Open", usd(trade.unrealized), signClass(trade.unrealized)), tile("Commissions", usd(trade.fees, 2)), tile(state.symbol, num(first.spot))),
+      hist.length > 1 ? chart({ dates: true, zero: true, height: 200, yfmt: v => usd(v), label: "P&L of the trade", marks: batches.map((q, i) => ({ date: q[0].date, letter: i ? `A${i}` : "O", name: title(i) })), series: [{ name: "P&L", color: "var(--s1)", points: hist }] })
+        : h("p", { class: "sub" }, "Press ▶ Play at the top to move forward. Pause when you want to adjust.")));
+    if (trade.legs.length) top.push(card("Open legs", "Close or roll a leg here, or click prices in the chain. The change is executed at the prices of this date.",
+      table(["Leg", "Qty", "Paid", "Now", "Delta", "ATRs away", "P&L", ""], trade.legs.map(l => [l.type === "S" ? "Shares ×100" : `${l.expiry} (${dte(l.expiry) ?? "–"}d) ${strikeText(l.strike)} ${l.type === "C" ? "call" : "put"}`,
+        num(l.qty, 0), num(l.price), num(l.mark) + (l.source === "quote" || l.source === "spot" ? "" : " *"), num(l.qty * l.delta * 100, 1), away(l), h("td", { class: signClass(l.pnl) }, usd(l.pnl)),
         h("span", {}, h("button", { onclick: () => add([{ ...l, qty: -l.qty }]) }, "Close"), " ", l.type !== "S" && h("button", { onclick: act(async () => {
           const later = first.expiries.find(e => e.expiry > l.expiry);
           if (!later) throw new Error("There is no later expiry to roll to.");
           const ks = (await chainFor(later.expiry)).rows.filter(r => r.type === l.type).map(r => r.strike);
           await add([{ ...l, qty: -l.qty }, { ...l, expiry: later.expiry, strike: ks.reduce((a, b) => Math.abs(b - l.strike) < Math.abs(a - l.strike) ? b : a) }]);
         }) }, "Roll"))])),
-      estimated && h("p", { class: "sub" }, "* No quote on this date; estimated from the contract's last known IV."),
-      h("div", { style: "margin-top:14px" }, hist.length > 1 ? chart({ dates: true, zero: true, height: 200, yfmt: v => usd(v), series: [{ name: "P&L", color: "var(--s1)", points: hist }] }) : h("p", { class: "sub" }, "Step the date or time forward to see the P&L history."))));
-    extra.push(card("Transactions", null, table(["Date", "Leg", "Quantity", "Price", "Commission"], trade.transactions.map(t => [t.date, t.type === "S" ? "Shares ×100" : `${t.expiry} ${strikeText(t.strike)} ${t.type === "C" ? "call" : "put"}`, num(t.qty, 0), num(t.price), usd(t.fee, 2)]), 2)));
+      estimated && h("p", { class: "sub", style: "margin:8px 0 0" }, "* No quote on this date; estimated from the contract's last known IV.")));
+    log.push(card("What was done", "P&L after each change, and how much was made or lost until the next one.", table(["Date", "Step", "Trades", "P&L then", "Until the next step", "Commission"], batches.map((q, i) => {
+      const was = at.get(q[0].date), next = i + 1 < batches.length ? at.get(batches[i + 1][0].date) : trade.pnl, made = was == null || next == null ? null : next - was;
+      return [q[0].date, title(i), q.map(l => `${l.qty > 0 ? "Buy" : "Sell"} ${Math.abs(l.qty)} ${l.type === "S" ? "×100 shares" : `${l.expiry} ${strikeText(l.strike)} ${l.type === "C" ? "call" : "put"}`} at ${num(l.price)}`).join(", "),
+        h("td", { class: signClass(was ?? 0) }, usd(was)), h("td", { class: signClass(made ?? 0) }, usd(made)), usd(q.reduce((s, l) => s + l.fee, 0), 2)];
+    }), 3)));
   }
   drawPending(null);
   await refresh();
-  return [bar, h("div", { class: "explorer" }, risk, h("div", { class: "stack" }, chain, ticket)), ...extra,
-    card("Price slices", "P&L, margin (Reg T) and Greeks if the price moves. Margin and Greeks are for the scenario set by the sliders.", below)];
+  return [bar, top.length > 0 && h("div", { class: "two" }, top), h("div", { class: "explorer" }, risk, h("div", { class: "stack" }, x.pending.length ? [ticket, chain] : [chain, ticket])), ...log,
+    card("Price slices", "P&L, margin (Reg T) and Greeks if the price moves. Margin and Greeks are for the scenario set by the sliders.", below)].filter(Boolean);
 }

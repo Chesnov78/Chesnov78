@@ -109,3 +109,6 @@ details .scroll { max-height: 260px; }
 .note { border-left: 3px solid var(--s4); padding: 4px 10px; margin: 8px 0; }
 #toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: min(90vw, 640px); background: var(--raised); color: var(--ink); border: 1px solid var(--s1); padding: 10px 16px; border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.6); z-index: 10; }
 .events { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; } .events .chip { margin: 0; padding: 3px 9px; border-color: var(--edge); background: var(--well); font-weight: 500; }
+#play { min-width: 92px; }
+@media (min-width: 900px) { header { position: sticky; top: 0; z-index: 5; } }
+#toast { pointer-events: none; }
