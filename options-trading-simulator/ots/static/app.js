@@ -1,8 +1,9 @@
 import { h, num, pct, usd, compact, signClass, tile, table, chart, heatmap } from "./ui.js";
+import { explorerTab } from "./explorer.js";
 
 const $ = id => document.getElementById(id);
-const state = { symbols: [], symbol: null, date: null, tab: "data", expiry: null, legs: [], name: "Custom", strategies: [],
-  dte: 45, slippage: 0.5, commission: 0.65, maxDte: "", smiles: [], selected: null, bt: null, runs: [] };
+const state = { symbols: [], symbol: null, date: null, tab: "data", x: null, strategies: [],
+  slippage: 0.5, commission: 0.65, maxDte: "", smiles: [], bt: null, runs: [] };
 const COLORS = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)"];
 
 async function api(path, { method = "GET", body, form, ...query } = {}) {
@@ -56,10 +57,14 @@ function setDate(d) {
   state.date = all.findLast(x => x <= d) ?? all[0];
   render();
 }
+document.addEventListener("keydown", e => {
+  const n = { "[": -1, "]": 1 }[e.key];
+  if (n && state.symbol && !e.target.closest("input, select, textarea")) step(n);
+});
 const step = n => { const all = dates(); setDate(all[Math.max(0, Math.min(all.length - 1, all.indexOf(state.date) + n))]); };
 $("date").addEventListener("change", e => e.target.value && setDate(e.target.value));
 $("symbol").addEventListener("change", e => {
-  state.symbol = e.target.value; state.legs = []; state.name = "Custom"; state.expiry = state.selected = null; state.runs = []; state.smiles = [];
+  state.symbol = e.target.value; state.x = null; state.runs = []; state.smiles = [];
   if (state.bt) state.bt.start = state.bt.end = null;
   if (!dates().includes(state.date)) state.date = dates().at(-1);
   render();
@@ -96,8 +101,8 @@ async function dataTab() {
   const list = h("div", {});
   const renderList = () => list.replaceChildren(state.symbols.length ? table(["Symbol", "From", "To", "Days", "Quotes", ""], state.symbols.map(q =>
     [q.symbol, q.dates[0], q.dates.at(-1), num(q.dates.length, 0), num(q.quotes, 0), h("button", { onclick: act(async () => {
-      if (!confirm(`Delete all ${q.symbol} data and its positions?`)) return;
-      await api(`symbols/${encodeURIComponent(q.symbol)}`, { method: "DELETE" }); state.legs = []; state.runs = []; await loadSymbols(); render();
+      if (!confirm(`Delete all ${q.symbol} data and its trades?`)) return;
+      await api(`symbols/${encodeURIComponent(q.symbol)}`, { method: "DELETE" }); state.x = null; state.runs = []; await loadSymbols(); render();
     }) }, "Delete")])) : h("div", { class: "empty" }, "No data yet. Import a file or load the sample data."));
   renderList();
 
@@ -137,108 +142,6 @@ async function dataTab() {
       h("div", { class: "row" }, field("Files", file), field("Symbol (if not in the file)", symbol), field("Risk-free rate %", rate), h("button", { class: "primary", onclick: upload }, "Import")), log),
     card("Loaded data", null, list),
     card("Sample data", "About 18 months of made-up daily chains under the symbol DEMO. Use it to learn the app, not to judge a strategy.", h("button", { onclick: demo }, "Load sample data")),
-  ];
-}
-
-// ---- trade
-
-function addLeg(type, side, strike) {
-  const leg = { type, qty: side, expiry: type === "S" ? null : state.expiry, strike: type === "S" ? null : strike };
-  const same = state.legs.find(l => l.type === leg.type && l.expiry === leg.expiry && l.strike === leg.strike);
-  if (same) same.qty += side; else state.legs.push(leg);
-  state.legs = state.legs.filter(l => l.qty);
-  state.name = "Custom";
-  render();
-}
-async function tradeTab() {
-  const c = await api("chain", { ...here(), expiry: state.expiry });
-  state.expiry = c.expiry;
-  const live = new Set(c.expiries.map(e => e.expiry));
-  state.legs = state.legs.filter(l => l.type === "S" || live.has(l.expiry));
-  const byStrike = new Map();
-  for (const r of c.rows) byStrike.set(r.strike, { ...byStrike.get(r.strike), [r.type]: r });
-  const strikes = [...byStrike.keys()];
-  const atm = strikes.find(k => k >= c.spot);
-  const px = (r, side) => {
-    const v = r && (side > 0 ? r.ask : r.bid);
-    return h("td", {}, r ? h("button", { class: "px", "aria-label": `${side > 0 ? "Buy" : "Sell"} ${num(r.strike)} ${r.type === "C" ? "call" : "put"}`, onclick: () => addLeg(r.type, side, r.strike) }, num(v ?? r.mid)) : "");
-  };
-  const chain = h("div", { class: "scroll" }, h("table", {},
-    h("thead", {}, h("tr", {}, ["Call OI", "IV", "Delta", "Bid", "Ask", "Strike", "Bid", "Ask", "Delta", "IV", "Put OI"].map((t, i) => h("th", { style: i === 5 && "text-align:center" }, t)))),
-    h("tbody", {}, strikes.map(k => {
-      const { C, P } = byStrike.get(k), td = t => h("td", {}, t);
-      return h("tr", { class: k === atm && "atm" }, td(num(C?.oi, 0)), td(pct(C?.iv)), td(num(C?.delta)), px(C, -1), px(C, 1), h("td", { class: "k" }, num(k, k % 1 ? 2 : 0)),
-        px(P, -1), px(P, 1), td(num(P?.delta)), td(pct(P?.iv)), td(num(P?.oi, 0)));
-    }))));
-  queueMicrotask(() => requestAnimationFrame(() => { const r = chain.querySelector(".atm"); if (r) chain.scrollTop = r.offsetTop - 250; }));
-
-  let strategy = "bull_put_spread";
-  const ticket = card("Order ticket", "Click a bid to sell or an ask to buy, or start from a strategy.",
-    h("div", { class: "row" },
-      field("Strategy", select(state.strategies.map(t => [t.id, t.name]), strategy, v => strategy = v)),
-      field("Target days to expiry", numberInput(state.dte, v => state.dte = v ?? 45, { min: 1 })),
-      h("button", { onclick: act(async () => {
-        const id = strategy;
-        state.legs = await api("resolve", { method: "POST", body: { ...here(), strategy: id, dte: state.dte } });
-        state.name = state.strategies.find(t => t.id === id).name;
-        state.expiry = state.legs.find(l => l.expiry)?.expiry ?? state.expiry; await render();
-      }) }, "Use strategy"),
-      h("button", { onclick: () => addLeg("S", 1) }, "+100 shares")));
-  if (state.legs.length) {
-    let p, error;
-    try { p = await api("payoff", { method: "POST", body: { ...here(), legs: state.legs, slippage: state.slippage } }); } catch (e) { error = e.message; }
-    ticket.append(table(["Leg", "Quantity", "Fill price", ""], state.legs.map((l, i) => [l.type === "S" ? "Shares (×100)" : legText(l).replace(/^\S+ /, ""),
-      numberInput(l.qty, v => { if (v) l.qty = Math.trunc(v); state.legs = v ? state.legs : state.legs.filter(x => x !== l); render(); }, { step: 1, "aria-label": "Quantity, negative to sell" }),
-      num(p?.legs[i].price), h("button", { "aria-label": "Remove leg", onclick: () => { state.legs.splice(i, 1); render(); } }, "✕")])));
-    if (error) ticket.append(h("p", { class: "note" }, error));
-    if (p) {
-      const est = p.approximate ? " (est.)" : "";
-      const name = h("input", { value: state.name, maxlength: 80, onchange: e => state.name = e.target.value || "Custom" });
-      ticket.append(h("div", { class: "tiles", style: "margin-top:12px" }, tile(p.cost < 0 ? "Net credit" : "Net debit", usd(Math.abs(p.cost))),
-        tile("Max profit" + est, p.max_profit == null ? "Unlimited" : usd(p.max_profit)), tile("Max loss" + est, p.max_loss == null ? "Unlimited" : usd(p.max_loss)),
-        tile("Breakeven" + est, p.breakevens.map(b => num(b)).join(" / ") || "–"),
-        tile("Delta", num(p.greeks.delta, 1)), tile("Gamma", num(p.greeks.gamma)), tile("Theta / day", usd(p.greeks.theta)), tile("Vega / vol pt", usd(p.greeks.vega))),
-        h("div", { class: "row" }, field("Position name", name), ...costFields(),
-          h("button", { class: "primary", onclick: act(async () => {
-            await api("positions", { method: "POST", body: { ...here(), legs: state.legs, name: state.name, slippage: state.slippage, commission: state.commission } });
-            state.legs = []; state.name = "Custom"; state.selected = null; toast("Position opened."); go("positions");
-          }) }, "Open position")),
-        h("div", { style: "margin-top:14px" }, chart({ xname: "Price", yfmt: v => usd(v), zero: true, label: "Profit and loss by underlying price",
-          refs: [{ x: p.spot, label: `Spot ${num(p.spot)}` }],
-          series: [{ name: `At expiry ${p.front_expiry}`, color: COLORS[0], points: p.x.map((x, i) => [x, p.expiry[i]]) }, { name: "Today", color: COLORS[1], points: p.x.map((x, i) => [x, p.today[i]]) }] })));
-    }
-  }
-  return [h("div", { class: "trade" }, card("Option chain", null,
-    h("div", { class: "row", style: "margin-bottom:10px" }, field("Expiry", select(c.expiries.map(e => [e.expiry, `${e.expiry} (${e.dte}d)`]), c.expiry, v => { state.expiry = v; render(); }))),
-    c.rows.length ? chain : h("div", { class: "empty" }, "No unexpired options on this date.")), ticket)];
-}
-
-// ---- positions
-
-async function positionsTab() {
-  const all = await api("positions", here());
-  if (!all.length) return [card("Positions", null, h("div", { class: "empty" }, `No ${state.symbol} positions opened on or before ${state.date}. `, h("button", { onclick: () => go("trade") }, "Open one")))];
-  const open = all.filter(p => p.status === "open"), sum = f => open.reduce((a, p) => a + f(p), 0);
-  const done = all.filter(p => p.status !== "open").reduce((a, p) => a + p.pnl, 0), live = sum(p => p.pnl);
-  if (!all.some(p => p.id === state.selected)) state.selected = all[0].id;
-  const cur = all.find(p => p.id === state.selected);
-  const hist = await api(`positions/${cur.id}/history`, { date: state.date });
-  const closeBtn = p => h("button", { onclick: act(async () => { await api(`positions/${p.id}/close`, { method: "POST", body: { date: state.date, slippage: state.slippage, commission: state.commission } }); toast("Position closed."); await render(); }) }, "Close");
-  const delBtn = p => h("button", { onclick: act(async () => { if (confirm(`Delete “${p.name}” from the record?`)) { await api(`positions/${p.id}`, { method: "DELETE" }); await render(); } }) }, "Delete");
-  const estimated = cur.legs.some(l => l.source === "model" || l.source === "intrinsic");
-  return [
-    card("Portfolio", `As of ${state.date}. Move the date at the top to step through time.`, h("div", { class: "tiles" },
-      tile("Open P&L", usd(live), signClass(live)), tile("Closed P&L", usd(done), signClass(done)), tile("Open positions", open.length),
-      tile("Delta", num(sum(p => p.greeks.delta), 1)), tile("Gamma", num(sum(p => p.greeks.gamma))), tile("Theta / day", usd(sum(p => p.greeks.theta))), tile("Vega / vol pt", usd(sum(p => p.greeks.vega)))),
-      table(["Position", "Status", "Opened", "Entry cost", "P&L", "Delta", "Theta", "Vega", ""], all.map(p => [
-        h("button", { "aria-pressed": p.id === cur.id, style: p.id === cur.id && "border-color:var(--s1)", onclick: () => { state.selected = p.id; render(); } }, p.name),
-        p.status + (p.close_date ? ` ${p.close_date}` : ""), p.open_date, usd(p.cost), h("td", { class: signClass(p.pnl) }, usd(p.pnl)), num(p.greeks.delta, 1), usd(p.greeks.theta), usd(p.greeks.vega),
-        h("span", {}, p.status === "open" ? closeBtn(p) : "", " ", delBtn(p))]), 2),
-      h("div", { class: "row", style: "margin-top:12px" }, ...costFields())),
-    card(cur.name, `P&L after ${usd(cur.fees, 2)} in commissions, marked at mid.`,
-      table(["Leg", "Entry", "Mark", "IV", "P&L"], cur.legs.map(l => [legText(l), num(l.entry), num(l.mark) + (l.source === "model" || l.source === "intrinsic" ? " *" : ""), pct(l.iv), h("td", { class: signClass(l.pnl) }, usd(l.pnl))])),
-      estimated && h("p", { class: "sub" }, "* No quote on this date; estimated from the contract's last known IV."),
-      h("div", { style: "margin-top:14px" }, chart({ dates: true, zero: true, yfmt: v => usd(v), series: [{ name: "P&L", color: COLORS[0], points: hist }] }))),
   ];
 }
 
@@ -343,7 +246,8 @@ async function backtestTab() {
 
 // ---- shell
 
-const TABS = { data: ["Data", dataTab], trade: ["Trade", tradeTab], positions: ["Positions", positionsTab], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], backtest: ["Backtest", backtestTab] };
+const ctx = { state, api, act, render, card, field, numberInput, select, toast, here, costFields };
+const TABS = { explore: ["Explorer", () => explorerTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
 function go(tab) { state.tab = tab; render(); }
 function syncClock() {
   $("date").value = state.date ?? ""; $("date").min = dates()[0] ?? ""; $("date").max = dates().at(-1) ?? "";
@@ -364,6 +268,6 @@ async function render() {
 try {
   state.strategies = await api("strategies");
   await loadSymbols();
-  state.tab = state.symbol ? "trade" : "data";
+  state.tab = state.symbol ? "explore" : "data";
 } catch (e) { toast(e.message); }
 render();

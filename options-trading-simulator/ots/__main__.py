@@ -1,4 +1,4 @@
-"""Command line: python -m ots [serve | demo | import FILE... | theta SYMBOL | massive SYMBOL]"""
+"""Command line: python -m ots [serve | app | install-app | demo | import FILE... | theta SYMBOL | massive SYMBOL]"""
 import argparse
 import datetime as dt
 
@@ -12,6 +12,9 @@ def main():
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("serve", help="start the app (default)")
     s.add_argument("--port", type=int, default=8000)
+    sub.add_parser("app", help="open the simulator in its own window")
+    w = sub.add_parser("install-app", help="create a double-clickable macOS app")
+    w.add_argument("--folder", default="~/Desktop")
     sub.add_parser("demo", help="load synthetic sample data")
     i = sub.add_parser("import", help="import provider files (CSV, optionally .gz or .zip)")
     i.add_argument("files", nargs="+")
@@ -26,7 +29,13 @@ def main():
     m.add_argument("symbol")
     a = p.parse_args()
 
-    if a.cmd == "demo":
+    if a.cmd == "app":
+        from . import desktop
+        desktop.run()
+    elif a.cmd == "install-app":
+        from . import desktop
+        print("Created", desktop.install(a.folder))
+    elif a.cmd == "demo":
         print(demo.load(connect()))
     elif a.cmd == "import":
         con = connect()

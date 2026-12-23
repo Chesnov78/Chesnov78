@@ -1,4 +1,5 @@
 """SQLite storage."""
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -21,17 +22,45 @@ CREATE TABLE IF NOT EXISTS daily (
   net_gex REAL, flip REAL, call_wall REAL, put_wall REAL,
   PRIMARY KEY (symbol, date)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS positions (
-  id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, name TEXT NOT NULL, open_date TEXT NOT NULL,
-  legs TEXT NOT NULL, open_fee REAL NOT NULL,
-  close_date TEXT, close_prices TEXT, close_fee REAL NOT NULL DEFAULT 0
+CREATE TABLE IF NOT EXISTS trades (id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS transactions (
+  id INTEGER PRIMARY KEY, trade_id INTEGER NOT NULL, batch INTEGER NOT NULL, date TEXT NOT NULL,
+  type TEXT NOT NULL, expiry TEXT, strike REAL, qty INTEGER NOT NULL, price REAL NOT NULL, fee REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS transactions_by_trade ON transactions (trade_id, id);
 """
 
 
 def db_path():
     default = Path(__file__).resolve().parent.parent / "data" / "simulator.db"
     return Path(os.environ.get("OTS_DB", default))
+
+
+def _migrate_positions(con):
+    """Turn the first version's fixed positions into trades. The old table is kept under another name."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='positions'").fetchone():
+        return
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        for p in con.execute("SELECT * FROM positions ORDER BY id").fetchall():
+            legs = json.loads(p["legs"])
+            tid = con.execute("INSERT INTO trades (symbol, name) VALUES (?,?)", (p["symbol"], p["name"])).lastrowid
+            rows = [(tid, 1, p["open_date"], l, l["qty"], l["price"], p["open_fee"]) for l in legs]
+            if p["close_date"]:
+                live = [(l, px) for l, px in zip(legs, json.loads(p["close_prices"]))
+                        if l["type"] == "S" or l["expiry"] > p["close_date"]]
+                rows += [(tid, 2, p["close_date"], l, -l["qty"], px, p["close_fee"]) for l, px in live]
+            seen = set()  # the fee was stored per position; put it on the first row of each batch
+            for tid_, batch, date, l, qty, px, fee in rows:
+                con.execute("INSERT INTO transactions (trade_id,batch,date,type,expiry,strike,qty,price,fee) "
+                            "VALUES (?,?,?,?,?,?,?,?,?)", (tid_, batch, date, l["type"], l["expiry"], l["strike"],
+                                                           qty, px, 0.0 if batch in seen else fee))
+                seen.add(batch)
+        con.execute("ALTER TABLE positions RENAME TO positions_v1")
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
 
 
 def connect(path=None):
@@ -42,4 +71,5 @@ def connect(path=None):
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.executescript(SCHEMA)
+    _migrate_positions(con)
     return con

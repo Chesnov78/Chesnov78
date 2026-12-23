@@ -70,6 +70,7 @@ export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v =
   const pad = (hi - lo) * .06 || Math.abs(hi) * .1 || 1;
   if (!(zero || bars) || lo < 0) lo -= pad;
   if (!(zero || bars) || hi > 0) hi += pad;
+  if (hi === lo) { lo -= 1; hi += 1; }
   const x0 = X(xs[0]), x1 = X(xs.at(-1));
   const inRange = refs.filter(r => r.x != null && r.x >= x0 && r.x <= x1).sort((a, b) => a.x - b.x);
 
@@ -93,6 +94,7 @@ export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v =
     }
     const nx = Math.max(2, Math.floor((W - L) / 110));
     const xt = dates ? Array.from({ length: Math.min(nx, xs.length) }, (_, i, a) => xs[Math.round(i * (xs.length - 1) / (Math.min(nx, xs.length) - 1))]) : ticks(x0, x1, Math.max(3, nx));
+    if (dates && xt.length > 2 && px(xt.at(-1)) - px(xt.at(-2)) < 105) xt.splice(-2, 1);
     xt.forEach((t, i) => svg.append(s("text", { x: px(t), y: H - 7, "text-anchor": dates && i === xt.length - 1 ? "end" : "middle" }, dates ? t : xfmt(t))));
     if (bars) {
       const gap = Math.min(...xs.slice(1).map((x, i) => px(x) - px(xs[i])));

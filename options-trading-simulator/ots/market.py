@@ -8,7 +8,7 @@ from datetime import date as Date
 import numpy as np
 
 from . import pricing
-from .analytics import MULTIPLIER, load_day
+from .analytics import load_day
 
 GREEKS = ("delta", "gamma", "theta", "vega")
 
@@ -75,53 +75,3 @@ class Market:
         args = (spot, leg["strike"], days_between(date, leg["expiry"]) / 365, last["r"], last["q"], last["iv"], is_call)
         return {**flat, "price": float(pricing.price(*args)), "iv": last["iv"],
                 **{g: float(v) for g, v in pricing.greeks(*args).items()}, "source": "model"}
-
-
-def payoff(market, date, legs):
-    """P&L of a set of legs today and at the first expiry, with max profit/loss and breakevens.
-
-    Each leg needs an entry `price`. Later-dated legs are valued with their current IV.
-    """
-    market.require_date(date)
-    spot = market.spots[date]
-    expiries = [l["expiry"] for l in legs if l["type"] != "S"]
-    front = min(expiries) if expiries else date
-    marks = [market.mark(l, date) for l in legs]
-    carry = {}
-    for l in legs:
-        if l["type"] != "S":
-            row = market.con.execute("SELECT r, q FROM quotes WHERE symbol=? AND expiry=? AND strike=? AND type=? "
-                                     "AND date=?", (market.symbol, l["expiry"], l["strike"], l["type"], date)).fetchone()
-            carry[id(l)] = (row["r"], row["q"]) if row else (0.0, 0.0)
-
-    def value(s, when):
-        total = np.zeros_like(s)
-        for l, m in zip(legs, marks):
-            if l["type"] == "S":
-                v = s
-            else:
-                r, q = carry[id(l)]
-                v = pricing.price(s, l["strike"], days_between(when, l["expiry"]) / 365, r, q, m["iv"] or 0.0,
-                                  l["type"] == "C")
-            total = total + l["qty"] * MULTIPLIER * (v - l["price"])
-        return total
-
-    strikes = [l["strike"] for l in legs if l["type"] != "S"]
-    lo, hi = min([spot * 0.85, *(k * 0.95 for k in strikes)]), max([spot * 1.15, *(k * 1.05 for k in strikes)])
-    grid = np.unique(np.concatenate([np.linspace(lo, hi, 161), strikes, [spot]]))
-    # Extremes: beyond every strike the expiry P&L is linear, with slope = net calls + shares.
-    top = max([spot, *strikes]) * 5
-    wide = np.unique(np.concatenate([[1e-6], np.linspace(top / 2000, top, 2000), strikes, [spot]]))
-    pnl = value(wide, front)
-    slope = sum(l["qty"] for l in legs if l["type"] != "P")
-    cross = np.nonzero(np.sign(pnl[:-1]) * np.sign(pnl[1:]) < 0)[0]
-    breakevens = [float(wide[i] - pnl[i] * (wide[i + 1] - wide[i]) / (pnl[i + 1] - pnl[i])) for i in cross]
-    return {
-        "spot": spot, "front_expiry": front, "approximate": len(set(expiries)) > 1,
-        "x": grid.tolist(), "expiry": value(grid, front).tolist(), "today": value(grid, date).tolist(),
-        "max_profit": None if slope > 0 else float(pnl.max()),
-        "max_loss": None if slope < 0 else float(pnl.min()),
-        "breakevens": breakevens,
-        "cost": float(sum(l["qty"] * l["price"] * MULTIPLIER for l in legs)),
-        "greeks": {g: float(sum(l["qty"] * MULTIPLIER * m[g] for l, m in zip(legs, marks))) for g in GREEKS},
-    }

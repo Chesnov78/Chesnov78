@@ -13,10 +13,10 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import analytics, backtest, demo, portfolio, providers
+from . import analytics, backtest, demo, portfolio, providers, risk
 from .db import connect
 from .importer import ImportError_, import_file
-from .market import Market, MarketError, payoff
+from .market import Market, MarketError
 from .strategies import TEMPLATES, resolve
 
 
@@ -72,16 +72,17 @@ class Spec(BaseModel):
 class Ticket(BaseModel):
     symbol: str
     date: str
-    legs: list[Leg] = Field(min_length=1, max_length=12)
+    trade_id: int | None = None
+    legs: list[Leg] = Field([], max_length=40)
     slippage: float = Field(0.5, ge=0, le=1)
     commission: float = Field(0.65, ge=0)
     name: str = Field("Custom", max_length=80)
 
 
-class Close(BaseModel):
-    date: str
-    slippage: float = Field(0.5, ge=0, le=1)
-    commission: float = Field(0.65, ge=0)
+class Scenario(Ticket):
+    days: int = Field(0, ge=0)
+    iv_shift: float = Field(0, ge=-1, le=2)
+    width: float = Field(0.12, gt=0, le=0.9)
 
 
 class Resolve(BaseModel):
@@ -195,7 +196,8 @@ def load_demo(con=Depends(db)):
 
 @app.delete("/api/symbols/{symbol}")
 def delete_symbol(symbol: str, con=Depends(db)):
-    for table in ("quotes", "underlying", "daily", "positions"):
+    con.execute("DELETE FROM transactions WHERE trade_id IN (SELECT id FROM trades WHERE symbol=?)", (symbol,))
+    for table in ("quotes", "underlying", "daily", "trades"):
         con.execute(f"DELETE FROM {table} WHERE symbol=?", (symbol,))
     con.commit()
     return {"ok": True}
@@ -234,40 +236,45 @@ def _legs(ticket):
     return [l.model_dump() for l in ticket.legs]
 
 
-@app.post("/api/payoff")
-def ticket_payoff(t: Ticket, con=Depends(db)):
-    market = Market(con, t.symbol)
-    market.require_date(t.date)
-    legs = portfolio.fill_legs(market, t.date, _legs(t), t.slippage)
-    return {**payoff(market, t.date, legs), "legs": legs}
+@app.post("/api/analyze")
+def analyze(s: Scenario, con=Depends(db)):
+    """Risk graph of a trade (if given) combined with legs being tried out."""
+    market, held, extra = Market(con, s.symbol), [], {}
+    market.require_date(s.date)
+    if s.trade_id is not None:
+        trade = next((t for t in portfolio.list_trades(con, s.symbol, s.date) if t["id"] == s.trade_id), None)
+        if trade:
+            held, extra = trade["legs"], {"realized": trade["realized"], "fees": trade["fees"]}
+    pending = portfolio.fill_legs(market, s.date, _legs(s), s.slippage, {portfolio.key(l) for l in held})
+    return {**risk.analyze(market, s.date, held, pending, commission=s.commission, days=s.days,
+                           iv_shift=s.iv_shift, width=s.width, **extra), "pending": pending}
 
 
-@app.get("/api/positions")
-def positions(symbol: str, date: str, con=Depends(db)):
-    return portfolio.list_positions(con, symbol, date)
+@app.get("/api/trades")
+def trades(symbol: str, date: str, con=Depends(db)):
+    return portfolio.list_trades(con, symbol, date)
 
 
-@app.post("/api/positions")
-def open_position(t: Ticket, con=Depends(db)):
-    return {"id": portfolio.open_position(con, t.symbol, t.name, t.date, _legs(t), t.slippage, t.commission)}
+@app.post("/api/trades")
+def execute(t: Ticket, con=Depends(db)):
+    return {"id": portfolio.execute(con, t.symbol, t.date, _legs(t), t.trade_id, t.name, t.slippage, t.commission)}
 
 
-@app.post("/api/positions/{pid}/close")
-def close_position(pid: int, req: Close, con=Depends(db)):
-    portfolio.close_position(con, pid, req.date, req.slippage, req.commission)
+@app.post("/api/trades/{tid}/undo")
+def undo(tid: int, con=Depends(db)):
+    portfolio.undo(con, tid)
     return {"ok": True}
 
 
-@app.delete("/api/positions/{pid}")
-def delete_position(pid: int, con=Depends(db)):
-    con.execute("DELETE FROM positions WHERE id=?", (pid,))
-    con.commit()
+@app.delete("/api/trades/{tid}")
+def delete_trade(tid: int, con=Depends(db)):
+    portfolio.delete(con, tid)
     return {"ok": True}
 
 
-@app.get("/api/positions/{pid}/history")
-def position_history(pid: int, date: str, con=Depends(db)):
-    return portfolio.history(con, pid, date)
+@app.get("/api/trades/{tid}/history")
+def trade_history(tid: int, date: str, con=Depends(db)):
+    return portfolio.history(con, tid, date)
 
 
 @app.get("/api/vol")

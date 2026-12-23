@@ -1,0 +1,179 @@
+// Explorer: one screen to build, test, adjust and replay a trade.
+import { h, num, pct, usd, signClass, tile, table, chart } from "./ui.js";
+
+const COLORS = { expiry: "var(--s1)", today: "var(--s2)", scenario: "var(--s3)" };
+const GREEKS = [["delta", "Delta"], ["gamma", "Gamma"], ["theta", "Theta"], ["vega", "Vega"]];
+const key = l => `${l.type}|${l.expiry ?? ""}|${l.strike ?? ""}`;
+const strikeText = k => num(k, k % 1 ? 2 : 0);
+
+/** state.x holds what belongs to this screen; ctx gives access to the shared shell. */
+export const fresh = () => ({ trade: null, pending: [], name: "Custom", expiry: null, days: 0, shift: 0, width: 12, greek: "delta", strategy: "bull_put_spread", dte: 45 });
+
+export async function explorerTab(ctx) {
+  const { state, api, act, render, card, field, numberInput, select, toast, here } = ctx;
+  const x = state.x ??= fresh();
+  const [trades, first] = await Promise.all([api("trades", here()), api("chain", { ...here(), expiry: x.expiry })]);
+  const chains = new Map([[first.expiry, first]]);
+  const chainFor = async e => chains.get(e) ?? chains.set(e, await api("chain", { ...here(), expiry: e })).get(e);
+  x.expiry = first.expiry;
+  const trade = trades.find(t => t.id === x.trade) ?? null;
+  if (!trade) x.trade = null;
+  const live = new Set(first.expiries.map(e => e.expiry));
+  x.pending = x.pending.filter(l => l.type === "S" || live.has(l.expiry));
+
+  const add = legs => {
+    for (const l of legs) {
+      const same = x.pending.find(p => key(p) === key(l));
+      if (same) same.qty += l.qty; else x.pending.push({ type: l.type, expiry: l.expiry ?? null, strike: l.strike ?? null, qty: l.qty });
+    }
+    x.pending = x.pending.filter(l => l.qty);
+    return render();
+  };
+  const pick = id => { x.trade = id; x.pending = []; x.days = x.shift = 0; x.name = "Custom"; render(); };
+  const scenario = () => ({ ...here(), trade_id: x.trade, legs: x.pending, slippage: state.slippage, commission: state.commission, days: x.days, iv_shift: x.shift / 100, width: x.width / 100 });
+
+  // ---- trades bar
+  const bar = card(null, null, h("div", { class: "row" },
+    field("Trade", select([["", "New trade"], ...trades.map(t => [t.id, `${t.name} · ${t.open_date} · ${t.status} · ${usd(t.pnl)}`])], x.trade ?? "", v => pick(v ? +v : null))),
+    trade ? [h("button", { disabled: !trade.legs.length, onclick: () => { x.pending = []; add(trade.legs.map(l => ({ ...l, qty: -l.qty }))); } }, "Close all legs"),
+      h("button", { onclick: act(async () => { if (confirm(`Undo the last change to “${trade.name}”, made on ${trade.last_date}?`)) { await api(`trades/${trade.id}/undo`, { method: "POST" }); await render(); } }) }, "Undo last change"),
+      h("button", { onclick: act(async () => { if (confirm(`Delete “${trade.name}” and its history?`)) { await api(`trades/${trade.id}`, { method: "DELETE" }); pick(null); } }) }, "Delete trade")]
+    : [field("Start from", select(state.strategies.map(t => [t.id, t.name]), x.strategy, v => x.strategy = v)),
+      field("Days to expiry", numberInput(x.dte, v => x.dte = v ?? 45, { min: 1 })),
+      h("button", { onclick: act(async () => {
+        x.pending = await api("resolve", { method: "POST", body: { ...here(), strategy: x.strategy, dte: x.dte } });
+        x.name = state.strategies.find(t => t.id === x.strategy).name;
+        x.expiry = x.pending.find(l => l.expiry)?.expiry ?? x.expiry; await render();
+      }) }, "Load")],
+    trades.length > 1 && h("span", { class: "sub", style: "margin:0 0 6px auto" }, `All trades: `, h("b", { class: signClass(trades.reduce((a, t) => a + t.pnl, 0)) }, usd(trades.reduce((a, t) => a + t.pnl, 0))))));
+
+  // ---- chain, with the position marked on it
+  const held = new Map(trade?.legs.map(l => [key(l), l.qty]) ?? []);
+  const wanted = new Map(x.pending.map(l => [key(l), l.qty]));
+  const byStrike = new Map();
+  for (const r of first.rows) byStrike.set(r.strike, { ...byStrike.get(r.strike), [r.type]: r });
+  const strikes = [...byStrike.keys()], atm = strikes.find(k => k >= first.spot);
+  const signed = q => (q > 0 ? "+" : "−") + Math.abs(q);
+  const pos = (type, k) => {
+    const id = `${type}|${first.expiry}|${k}`, a = held.get(id), b = wanted.get(id);
+    return h("td", { class: "qty" }, a ? h("span", { class: `chip ${a > 0 ? "long" : "short"}`, title: "Open position" }, signed(a)) : "", b ? h("span", { class: "chip try", title: "Not executed yet" }, signed(b)) : "");
+  };
+  const px = (r, side) => h("td", {}, r ? h("button", { class: "px", "aria-label": `${side > 0 ? "Buy" : "Sell"} ${strikeText(r.strike)} ${r.type === "C" ? "call" : "put"}`,
+    onclick: () => add([{ type: r.type, expiry: first.expiry, strike: r.strike, qty: side }]) }, num((side > 0 ? r.ask : r.bid) ?? r.mid)) : "");
+  const td = t => h("td", {}, t);
+  const chainBox = h("div", { class: "scroll chain" }, h("table", {},
+    h("thead", {}, h("tr", {}, ["Pos", "Delta", "IV", "Bid", "Ask", "Strike", "Bid", "Ask", "IV", "Delta", "Pos"].map((t, i) => h("th", { style: i === 5 && "text-align:center" }, t)))),
+    h("tbody", {}, strikes.map(k => {
+      const { C, P } = byStrike.get(k);
+      return h("tr", { class: k === atm && "atm" }, pos("C", k), td(num(C?.delta)), td(pct(C?.iv)), px(C, -1), px(C, 1), h("td", { class: "k" }, strikeText(k)), px(P, -1), px(P, 1), td(pct(P?.iv)), td(num(P?.delta)), pos("P", k));
+    }))));
+  const keepScroll = x.scroll?.[0] === first.expiry ? x.scroll[1] : null;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    const r = chainBox.querySelector(".atm"); chainBox.scrollTop = keepScroll ?? (r ? r.offsetTop - 260 : 0);
+    chainBox.addEventListener("scroll", () => x.scroll = [first.expiry, chainBox.scrollTop]);
+  }));
+  const dte = e => first.expiries.find(q => q.expiry === e)?.dte;
+  const chain = card("Option chain", "Click a bid to sell, an ask to buy.",
+    h("div", { class: "row", style: "margin-bottom:8px" }, field("Expiry", select(first.expiries.map(e => [e.expiry, `${e.expiry} (${e.dte}d)`]), first.expiry, v => { x.expiry = v; render(); })),
+      h("button", { onclick: () => add([{ type: "S", qty: 1 }]) }, "+100 shares"), h("button", { onclick: () => add([{ type: "S", qty: -1 }]) }, "−100 shares")),
+    strikes.length ? chainBox : h("div", { class: "empty" }, "No unexpired options on this date."));
+
+  // ---- risk graph: only this part refreshes while a slider moves
+  const tiles = h("div", { class: "tiles" }), graph = h("div", {}), greekBox = h("div", {}), below = h("div", {}), problem = h("div", {});
+  const daysOut = h("output", {}), shiftOut = h("output", {});
+  const daysIn = h("input", { type: "range", min: 0, max: 1, step: 1, "aria-label": "Days forward" });
+  const shiftIn = h("input", { type: "range", min: -15, max: 30, step: .5, "aria-label": "Volatility change in points" });
+  shiftIn.value = x.shift;
+  const pendingBox = h("div", {});
+  let turn = 0, timer;
+  const refresh = async () => {
+    const mine = ++turn;
+    let a;
+    try { a = await api("analyze", { method: "POST", body: scenario() }); }
+    catch (e) { if (mine === turn) { problem.replaceChildren(h("p", { class: "note" }, e.message)); drawPending(null); } return; }
+    if (mine !== turn) return;
+    problem.replaceChildren();
+    x.days = Math.min(x.days, a.span);
+    daysIn.max = Math.max(a.span, 1); daysIn.value = x.days; daysIn.disabled = !a.span;
+    daysOut.textContent = `+${x.days}d (${a.when})`; shiftOut.textContent = `${x.shift > 0 ? "+" : ""}${num(x.shift, 1)} pts`;
+    const est = a.approximate ? " (est.)" : "", moved = x.days > 0 || x.shift !== 0;
+    tiles.replaceChildren(tile("P&L now", usd(a.pnl), signClass(a.pnl)), ...GREEKS.map(([g, n]) => tile(n, num(a.greeks[g], g === "gamma" ? 2 : 1))),
+      tile("Max profit" + est, a.max_profit == null ? "Unlimited" : usd(a.max_profit)), tile("Max loss" + est, a.max_loss == null ? "Unlimited" : usd(a.max_loss)),
+      tile("Breakeven" + est, a.breakevens.map(b => num(b)).join(" / ") || "–"), tile("Chance of profit", a.prob == null ? "–" : pct(a.prob, 0)));
+    const pts = ys => a.x.map((v, i) => [v, ys[i]]);
+    const sd = a.move ? [{ x: a.spot - a.move, label: "−1 SD" }, { x: a.spot + a.move, label: "+1 SD" }] : [];
+    graph.replaceChildren(chart({ xname: "Price", yfmt: v => usd(v), zero: true, height: 360, label: "Risk graph", refs: [{ x: a.spot, label: `Spot ${num(a.spot)}` }, ...sd],
+      series: [{ name: `Expiry ${a.front}`, color: COLORS.expiry, points: pts(a.expiry) }, { name: "Today", color: COLORS.today, points: pts(a.today) },
+        ...(moved ? [{ name: `Scenario ${a.when}, IV ${x.shift >= 0 ? "+" : "−"}${num(Math.abs(x.shift), 1)}`, color: COLORS.scenario, points: pts(a.scenario) }] : [])] }));
+    const drawGreek = () => greekBox.replaceChildren(h("div", { class: "row", style: "margin:14px 0 6px" }, field("Greek along the price", select(GREEKS, x.greek, v => { x.greek = v; drawGreek(); }))),
+      chart({ xname: "Price", yfmt: v => num(v, x.greek === "gamma" ? 2 : 1), zero: true, height: 150, label: x.greek, refs: [{ x: a.spot, label: "Spot" }], series: [{ name: GREEKS.find(g => g[0] === x.greek)[1], color: COLORS.scenario, points: pts(a.along[x.greek]) }] }));
+    drawGreek();
+    const money = v => h("td", { class: signClass(v) }, usd(v));
+    below.replaceChildren(table(["Move", "Price", "Today", "Scenario", "At expiry", "Delta", "Gamma", "Theta", "Vega"], a.slices.map(s =>
+      [`${s.pct > 0 ? "+" : s.pct < 0 ? "−" : ""}${Math.abs(s.pct)}%`, num(s.price), money(s.today), money(s.scenario), money(s.expiry), num(s.delta, 1), num(s.gamma), num(s.theta, 1), num(s.vega, 1)])));
+    drawPending(a.pending);
+  };
+  const slide = () => { clearTimeout(timer); timer = setTimeout(refresh, 40); };
+  daysIn.addEventListener("input", () => { x.days = +daysIn.value; slide(); });
+  shiftIn.addEventListener("input", () => { x.shift = +shiftIn.value; slide(); });
+
+  const risk = card("Risk graph", null, problem, tiles, graph,
+    h("div", { class: "sliders" }, h("label", {}, h("span", {}, "Days forward ", daysOut), daysIn), h("label", {}, h("span", {}, "Volatility ", shiftOut), shiftIn),
+      field("Price range ±%", numberInput(x.width, v => { x.width = Math.min(90, Math.max(1, v ?? 12)); refresh(); }, { min: 1, max: 90 })),
+      h("button", { onclick: () => { x.days = 0; x.shift = 0; shiftIn.value = 0; refresh(); } }, "Reset")),
+    greekBox);
+
+  // ---- legs being tried out
+  const shiftStrike = (l, step) => act(async () => {
+    const ks = [...new Set((await chainFor(l.expiry)).rows.filter(r => r.type === l.type).map(r => r.strike))];
+    const k = ks[ks.indexOf(l.strike) + step];
+    if (k != null) { l.strike = k; await render(); }
+  });
+  const moveExpiry = (l, e) => act(async () => {
+    const ks = (await chainFor(e)).rows.filter(r => r.type === l.type).map(r => r.strike);
+    if (!ks.length) throw new Error("No contracts at that expiry.");
+    l.strike = ks.reduce((a, b) => Math.abs(b - l.strike) < Math.abs(a - l.strike) ? b : a); l.expiry = e; await render();
+  })();
+  function drawPending(fills) {
+    if (!x.pending.length) { pendingBox.replaceChildren(h("p", { class: "sub" }, trade ? "To adjust, click prices in the chain, or use Close and Roll next to a leg. The graph shows the result before you execute." : "Click prices in the chain or load a strategy to start.")); return; }
+    const cost = fills?.reduce((a, l) => a + l.qty * l.price * 100, 0);
+    pendingBox.replaceChildren(
+      table(["Leg", "Quantity", "Strike", "Expiry", "Fill price", ""], x.pending.map((l, i) => [l.type === "S" ? "Shares ×100" : l.type === "C" ? "Call" : "Put",
+        numberInput(l.qty, v => { if (v) l.qty = Math.trunc(v); else x.pending.splice(i, 1); render(); }, { step: 1, "aria-label": "Quantity, negative to sell" }),
+        l.type === "S" ? "–" : h("span", { class: "nudge" }, h("button", { "aria-label": "Lower strike", onclick: shiftStrike(l, -1) }, "−"), h("b", {}, strikeText(l.strike)), h("button", { "aria-label": "Higher strike", onclick: shiftStrike(l, 1) }, "+")),
+        l.type === "S" ? "–" : select(first.expiries.map(e => [e.expiry, `${e.expiry} (${e.dte}d)`]), l.expiry, v => moveExpiry(l, v)),
+        num(fills?.[i]?.price), h("button", { "aria-label": "Remove leg", onclick: () => { x.pending.splice(i, 1); render(); } }, "✕")])),
+      h("div", { class: "row", style: "margin-top:10px" }, !trade && field("Trade name", h("input", { value: x.name, maxlength: 80, onchange: e => x.name = e.target.value || "Custom" })),
+        ...ctx.costFields(), h("button", { onclick: () => { x.pending = []; render(); } }, "Discard"),
+        h("button", { class: "primary", disabled: !fills, onclick: act(async () => {
+          const r = await api("trades", { method: "POST", body: { ...here(), trade_id: x.trade, name: x.name, legs: x.pending, slippage: state.slippage, commission: state.commission } });
+          x.trade = r.id; x.pending = []; x.name = "Custom"; toast(trade ? "Trade adjusted." : "Trade opened."); await render();
+        }) }, trade ? "Execute adjustment" : "Open trade"),
+        cost != null && h("span", { class: "sub", style: "margin:0 0 6px" }, `${cost < 0 ? "Credit" : "Debit"} ${usd(Math.abs(cost), 2)}`)));
+  }
+  const ticket = card(trade ? "Adjustment" : "New trade", null, pendingBox);
+
+  // ---- the open trade
+  const extra = [];
+  if (trade) {
+    const hist = await api(`trades/${trade.id}/history`, { date: state.date });
+    const estimated = trade.legs.some(l => l.source === "model" || l.source === "intrinsic");
+    extra.push(card(trade.name, `Opened ${trade.open_date}. ${trade.status === "closed" ? "Closed. " : ""}As of ${state.date}.`,
+      h("div", { class: "tiles" }, tile("Total P&L", usd(trade.pnl), signClass(trade.pnl)), tile("Open", usd(trade.unrealized)), tile("Realised", usd(trade.realized)), tile("Commissions", usd(trade.fees, 2))),
+      trade.legs.length > 0 && table(["Leg", "Quantity", "Average price", "Mark", "IV", "Delta", "P&L", ""], trade.legs.map(l => [l.type === "S" ? "Shares ×100" : `${l.expiry} (${dte(l.expiry) ?? "–"}d) ${strikeText(l.strike)} ${l.type === "C" ? "call" : "put"}`,
+        num(l.qty, 0), num(l.price), num(l.mark) + (l.source === "quote" || l.source === "spot" ? "" : " *"), pct(l.iv), num(l.qty * l.delta * 100, 1), h("td", { class: signClass(l.pnl) }, usd(l.pnl)),
+        h("span", {}, h("button", { onclick: () => add([{ ...l, qty: -l.qty }]) }, "Close"), " ", l.type !== "S" && h("button", { onclick: act(async () => {
+          const later = first.expiries.find(e => e.expiry > l.expiry);
+          if (!later) throw new Error("There is no later expiry to roll to.");
+          const ks = (await chainFor(later.expiry)).rows.filter(r => r.type === l.type).map(r => r.strike);
+          await add([{ ...l, qty: -l.qty }, { ...l, expiry: later.expiry, strike: ks.reduce((a, b) => Math.abs(b - l.strike) < Math.abs(a - l.strike) ? b : a) }]);
+        }) }, "Roll"))])),
+      estimated && h("p", { class: "sub" }, "* No quote on this date; estimated from the contract's last known IV."),
+      h("div", { style: "margin-top:14px" }, hist.length > 1 ? chart({ dates: true, zero: true, height: 200, yfmt: v => usd(v), series: [{ name: "P&L", color: "var(--s1)", points: hist }] }) : h("p", { class: "sub" }, "Step the date forward to see the P&L history."))));
+    extra.push(card("Transactions", null, table(["Date", "Leg", "Quantity", "Price", "Commission"], trade.transactions.map(t => [t.date, t.type === "S" ? "Shares ×100" : `${t.expiry} ${strikeText(t.strike)} ${t.type === "C" ? "call" : "put"}`, num(t.qty, 0), num(t.price), usd(t.fee, 2)]), 2)));
+  }
+  drawPending(null);
+  await refresh();
+  return [bar, h("div", { class: "explorer" }, risk, h("div", { class: "stack" }, chain, ticket)), ...extra,
+    card("Price slices", "P&L and Greeks if the price moves. Greeks are for the scenario set by the sliders.", below)];
+}

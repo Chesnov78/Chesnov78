@@ -29,12 +29,23 @@ h2 { font-size: 15px; margin: 0 0 2px; }
 nav { display: flex; overflow-x: auto; gap: 4px; padding: 0 16px; background: var(--surface); border-bottom: 1px solid var(--border); }
 nav button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--ink-2); padding: 9px 10px; white-space: nowrap; }
 nav button[aria-current=page] { color: var(--ink); border-color: var(--s1); font-weight: 600; }
-main { max-width: 1440px; margin: 0 auto; padding: 18px 20px 60px; display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+main { max-width: 1760px; margin: 0 auto; padding: 18px 20px 60px; display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
 .busy { opacity: .55; transition: opacity .15s .15s; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px; min-width: 0; }
 .two { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); }
-.trade { display: grid; gap: 16px; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; }
-@media (max-width: 1050px) { .trade { grid-template-columns: minmax(0, 1fr); } }
+.explorer { display: grid; gap: 16px; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); align-items: start; }
+.stack { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 1150px) { .explorer { grid-template-columns: minmax(0, 1fr); } }
+.chain { max-height: 500px; }
+.chain th, .chain td { padding: 3px 6px; }
+.chip { display: inline-block; min-width: 26px; padding: 0 5px; margin-left: 3px; border-radius: 4px; border: 1px solid; text-align: center; font-weight: 600; font-size: 12px; }
+.chip.long { color: var(--good-text); } .chip.short { color: var(--bad-text); }
+.chip.try { color: var(--ink); border-style: dashed; }
+.sliders { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 20px; margin-top: 12px; }
+.sliders label:has([type=range]) { flex: 1 1 220px; }
+.sliders output { color: var(--ink); font-weight: 600; }
+input[type=range] { padding: 0; accent-color: var(--s1); }
+.nudge { display: inline-flex; align-items: center; gap: 6px; } .nudge button { padding: 1px 8px; }
 .sub { color: var(--ink-2); margin: 0 0 10px; font-size: 13px; }
 label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--ink-2); }
 input, select, button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 5px 8px; }

@@ -6,10 +6,10 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from ots import analytics, backtest, demo, portfolio, pricing, providers
+from ots import analytics, backtest, demo, desktop, portfolio, pricing, providers, risk
 from ots.db import connect
 from ots.importer import ImportError_, import_file, normalize
-from ots.market import Market, MarketError, payoff
+from ots.market import Market, MarketError
 from ots.strategies import TEMPLATES, resolve
 
 
@@ -31,7 +31,8 @@ def dbfile(raw, tmp_path_factory):
 def con(dbfile):
     c = connect(dbfile)
     yield c
-    c.execute("DELETE FROM positions")
+    c.execute("DELETE FROM trades")
+    c.execute("DELETE FROM transactions")
     c.commit()
     c.close()
 
@@ -156,47 +157,101 @@ def test_iv_rank_has_no_lookahead(con):
     assert part["iv_rank"].iloc[-1] == full["iv_rank"].iloc[90]
 
 
-# ---- positions
+# ---- trades
 
-def test_spread_payoff_extremes(con):
+def test_spread_risk_graph(con):
     m = Market(con, "DEMO")
     d = m.dates[10]
     legs = portfolio.fill_legs(m, d, resolve(m, d, TEMPLATES["bull_put_spread"][1], 30), 0)
-    p = payoff(m, d, legs)
-    credit, width = -p["cost"], (legs[0]["strike"] - legs[1]["strike"]) * 100
+    p = risk.analyze(m, d, [], legs)
+    credit = -sum(l["qty"] * l["price"] for l in legs) * 100
+    width = (legs[0]["strike"] - legs[1]["strike"]) * 100
     assert p["max_profit"] == pytest.approx(credit)
     assert p["max_loss"] == pytest.approx(credit - width)
     assert p["breakevens"] == [pytest.approx(legs[0]["strike"] - credit / 100, abs=.01)]
+    assert p["pnl"] == pytest.approx(0, abs=.01)  # filled at mid, so flat right now
+    assert .5 < p["prob"] < 1
     call = portfolio.fill_legs(m, d, resolve(m, d, TEMPLATES["long_call"][1], 30), 0)
-    assert payoff(m, d, call)["max_profit"] is None
+    up = risk.analyze(m, d, [], call, iv_shift=.05)
+    assert up["max_profit"] is None
+    i = up["x"].index(up["spot"])
+    assert up["scenario"][i] - up["today"][i] == pytest.approx(5 * up["greeks"]["vega"], rel=.05)
+    later = risk.analyze(m, d, [], call, days=999)
+    assert later["when"] == later["front"] and later["scenario"] == pytest.approx(later["expiry"])
 
 
-def test_position_lifecycle(con):
+def test_adjust_roll_close_and_replay(con):
     m = Market(con, "DEMO")
-    d0, d1 = m.dates[10], m.dates[15]
-    legs = resolve(m, d0, TEMPLATES["long_straddle"][1], 30)
-    pid = portfolio.open_position(con, "DEMO", "s", d0, legs, slippage=1, commission=1)
-    first = portfolio.list_positions(con, "DEMO", d0)[0]
-    half_spreads = sum((m.mark(l, d0)["ask"] - m.mark(l, d0)["bid"]) / 2 * 100 for l in legs)
-    assert first["pnl"] == pytest.approx(-half_spreads - 2)
-    with pytest.raises(MarketError):
-        portfolio.close_position(con, pid, m.dates[9])
-    portfolio.close_position(con, pid, d1, slippage=0, commission=1)
-    final = portfolio.list_positions(con, "DEMO", m.dates[-1])[0]
-    expected = sum(100 * (m.mark(l, d1)["price"] - m.mark(l, d0)["ask"]) for l in legs) - 4
-    assert final["status"] == "closed" and final["pnl"] == pytest.approx(expected)
-    assert portfolio.list_positions(con, "DEMO", d0)[0]["status"] == "open"  # rewinding time
-    assert portfolio.history(con, pid, m.dates[-1])[-1] == [d1, pytest.approx(expected)]
+    d0, d1, d2 = m.dates[10], m.dates[15], m.dates[18]
+    short = resolve(m, d0, [{"type": "P", "qty": -2, "by": "delta", "value": .3}], 45)[0]
+    tid = portfolio.execute(con, "DEMO", d0, [short], slippage=0, commission=1)
+    view = lambda d: next(t for t in portfolio.list_trades(con, "DEMO", d) if t["id"] == tid)
+    price = lambda leg, d: m.mark(leg, d)["price"]
+    assert view(d0)["pnl"] == pytest.approx(-2)
+
+    lower = {**short, "strike": short["strike"] - 10}
+    roll = [{**short, "qty": 1}, {**lower, "qty": -1}]  # roll one of the two contracts down
+    before = risk.analyze(m, d1, view(d1)["legs"], portfolio.fill_legs(m, d1, roll, 0), fees=2, commission=1)
+    portfolio.execute(con, "DEMO", d1, roll, tid, slippage=0, commission=1)
+    v = view(d1)
+    assert {(l["strike"], l["qty"]) for l in v["legs"]} == {(short["strike"], -1), (lower["strike"], -1)}
+    assert v["realized"] == pytest.approx(100 * (price(short, d0) - price(short, d1)))
+    assert v["pnl"] == pytest.approx(200 * (price(short, d0) - price(short, d1)) - 4)
+    assert before["pnl"] == pytest.approx(v["pnl"], abs=.05)  # the preview matched the result
+
+    with pytest.raises(MarketError, match="already changed"):
+        portfolio.execute(con, "DEMO", d0, roll, tid)
+    portfolio.execute(con, "DEMO", d2, [{**l, "qty": -l["qty"]} for l in v["legs"]], tid, slippage=0, commission=1)
+    done = view(m.dates[-1])
+    assert done["status"] == "closed" and not done["legs"]
+    assert portfolio.history(con, tid, m.dates[-1])[-1] == [d2, pytest.approx(done["pnl"])]
+    assert len(view(d0)["legs"]) == 1  # going back in time shows the original trade
+    portfolio.undo(con, tid)
+    assert view(d2)["status"] == "open"
+    portfolio.undo(con, tid)
+    portfolio.undo(con, tid)
+    assert not portfolio.list_trades(con, "DEMO", d2)
 
 
-def test_expired_position_settles_at_intrinsic(con):
+def test_expired_trade_settles_at_intrinsic(con):
     m = Market(con, "DEMO")
     d = m.dates[10]
     legs = resolve(m, d, TEMPLATES["long_straddle"][1], 7)
-    portfolio.open_position(con, "DEMO", "s", d, legs)
-    v = portfolio.list_positions(con, "DEMO", m.dates[-1])[0]
-    assert v["status"] == "expired"
-    assert sum(l["mark"] for l in v["legs"]) == pytest.approx(abs(m.spot_asof(legs[0]["expiry"]) - legs[0]["strike"]))
+    portfolio.execute(con, "DEMO", d, legs, slippage=0, commission=0)
+    v = portfolio.list_trades(con, "DEMO", m.dates[-1])[0]
+    paid = sum(m.mark(l, d)["price"] for l in legs)
+    assert v["status"] == "closed"
+    assert v["pnl"] == pytest.approx(100 * (abs(m.spot_asof(legs[0]["expiry"]) - legs[0]["strike"]) - paid))
+
+
+def test_first_version_positions_are_migrated(tmp_path):
+    c = connect(tmp_path / "x.db")
+    c.execute("CREATE TABLE positions (id INTEGER PRIMARY KEY, symbol TEXT, name TEXT, open_date TEXT, legs TEXT, "
+              "open_fee REAL, close_date TEXT, close_prices TEXT, close_fee REAL)")
+    leg = '[{"type":"C","qty":1,"expiry":"2026-02-20","strike":100.0,"price":5.0}]'
+    c.execute("INSERT INTO positions VALUES (1,'X','a','2026-01-02',?,0.65,NULL,NULL,0)", (leg,))
+    c.execute("INSERT INTO positions VALUES (2,'X','b','2026-01-02',?,0.65,'2026-01-05','[7.0]',0.65)", (leg,))
+    c.commit()
+    c.close()
+    for _ in range(2):  # the second connection must not migrate again
+        c = connect(tmp_path / "x.db")
+    assert [(t["qty"], t["price"], t["fee"]) for t in portfolio.transactions(c, 2)] == [(1, 5, .65), (-1, 7, .65)]
+    assert len(portfolio.transactions(c, 1)) == 1
+    assert c.execute("SELECT COUNT(*) FROM positions_v1").fetchone()[0] == 2
+
+
+def test_mac_app_bundle(tmp_path):
+    app = desktop.install(tmp_path)
+    run = app / "Contents" / "MacOS" / "run"
+    assert run.stat().st_mode & 0o111 and "-m ots app" in run.read_text()
+
+
+def test_window_server_starts(monkeypatch, dbfile):
+    import urllib.request
+    monkeypatch.setenv("OTS_DB", str(dbfile))
+    server, url = desktop.start_server()
+    assert urllib.request.urlopen(url + "/api/strategies").status == 200
+    server.should_exit = True
 
 
 # ---- backtest
@@ -225,13 +280,16 @@ def test_api(dbfile, monkeypatch, con):
     api = TestClient(__import__("ots.api", fromlist=["app"]).app)
     s = api.get("/api/symbols").json()[0]
     q = {"symbol": "DEMO", "date": s["dates"][80]}
-    for path in ("chain", "vol", "gex", "positions"):
+    for path in ("chain", "vol", "gex", "trades"):
         assert api.get(f"/api/{path}", params=q).status_code == 200, path
     legs = api.post("/api/resolve", json={**q, "strategy": "iron_condor", "dte": 30}).json()
-    assert api.post("/api/payoff", json={**q, "legs": legs}).json()["max_loss"] < 0
-    pid = api.post("/api/positions", json={**q, "legs": legs}).json()["id"]
-    assert api.post(f"/api/positions/{pid}/close", json={"date": q["date"]}).status_code == 200
-    assert api.post("/api/positions", json={**q, "legs": [{"type": "C", "qty": 1}]}).status_code == 400
+    assert api.post("/api/analyze", json={**q, "legs": legs, "days": 5}).json()["max_loss"] < 0
+    tid = api.post("/api/trades", json={**q, "legs": legs}).json()["id"]
+    undo_all = [{**l, "qty": -l["qty"]} for l in legs]
+    assert api.post("/api/analyze", json={**q, "legs": undo_all, "trade_id": tid}).json()["span"] == 0
+    assert api.post("/api/trades", json={**q, "legs": undo_all, "trade_id": tid}).status_code == 200
+    assert api.get(f"/api/trades/{tid}/history", params=q).json()
+    assert api.post("/api/trades", json={**q, "legs": [{"type": "C", "qty": 1}]}).status_code == 400
     assert api.get("/api/chain", params={**q, "date": "1999-01-01"}).status_code == 400
     assert api.post("/api/backtest", json={"symbol": "DEMO", "legs": [{"type": "S", "qty": 1}]}).status_code == 400
     assert "<title>" in api.get("/").text

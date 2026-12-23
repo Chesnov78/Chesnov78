@@ -1,6 +1,4 @@
-"""Paper positions: open, value as of any date, and close."""
-import json
-
+"""Paper trades as a log of transactions, so they can be adjusted, rolled and replayed on any date."""
 from .analytics import MULTIPLIER
 from .market import GREEKS, Market, MarketError, fill_price
 
@@ -9,8 +7,16 @@ def option_contracts(legs):
     return sum(abs(l["qty"]) for l in legs if l["type"] != "S")
 
 
-def fill_legs(market, date, legs, slippage):
-    """Attach a fill price to each leg; every option must be quoted on `date`."""
+def key(leg):
+    return leg["type"], leg["expiry"], leg["strike"]
+
+
+def fill_legs(market, date, legs, slippage, held=()):
+    """Attach a fill price to each leg.
+
+    Options must be quoted on `date`, except contracts already `held`, which may be traded at their
+    model price so that a position can always be closed.
+    """
     out = []
     for leg in legs:
         if not leg["qty"]:
@@ -18,83 +24,137 @@ def fill_legs(market, date, legs, slippage):
         if leg["type"] != "S" and leg["expiry"] <= date:
             raise MarketError("That option has already expired.")
         m = market.mark(leg, date)
-        if m["source"] not in ("quote", "spot"):
+        if m["source"] not in ("quote", "spot") and key(leg) not in held:
             raise MarketError(f"No quote for {leg['expiry']} {leg['strike']:g}{leg['type']} on {date}.")
         out.append({**leg, "price": fill_price(m, 1 if leg["qty"] > 0 else -1, slippage)})
     return out
 
 
-def open_position(con, symbol, name, date, legs, slippage=0.5, commission=0.65):
-    market = Market(con, symbol)
-    market.require_date(date)
-    if not legs:
-        raise MarketError("Add at least one leg.")
-    filled = fill_legs(market, date, legs, slippage)
-    cur = con.execute("INSERT INTO positions (symbol,name,open_date,legs,open_fee) VALUES (?,?,?,?,?)",
-                      (symbol, name, date, json.dumps(filled), commission * option_contracts(filled)))
-    con.commit()
-    return cur.lastrowid
+def merge(legs):
+    """Combine legs on the same contract and drop those that cancel out."""
+    out = {}
+    for leg in legs:
+        out.setdefault(key(leg), {**leg, "qty": 0})["qty"] += leg["qty"]
+    return [l for l in out.values() if l["qty"]]
 
 
-def _get(con, pid):
-    row = con.execute("SELECT * FROM positions WHERE id=?", (pid,)).fetchone()
+def _trade(con, tid):
+    row = con.execute("SELECT * FROM trades WHERE id=?", (tid,)).fetchone()
     if not row:
-        raise MarketError("Position not found.")
+        raise MarketError("Trade not found.")
     return row
 
 
-def close_position(con, pid, date, slippage=0.5, commission=0.65):
-    pos = _get(con, pid)
-    market = Market(con, pos["symbol"])
+def transactions(con, tid, date="9999"):
+    return [dict(r) for r in con.execute(
+        "SELECT * FROM transactions WHERE trade_id=? AND date<=? ORDER BY id", (tid, date))]
+
+
+def holdings(txs):
+    """Net quantity, average price and realised P&L per contract."""
+    out = {}
+    for tx in txs:
+        h = out.setdefault(key(tx), {"type": tx["type"], "expiry": tx["expiry"], "strike": tx["strike"],
+                                     "qty": 0, "price": 0.0, "realized": 0.0})
+        qty, new = h["qty"], tx["qty"]
+        if qty * new >= 0:
+            h["price"] = (h["price"] * abs(qty) + tx["price"] * abs(new)) / (abs(qty) + abs(new))
+        else:
+            closed = min(abs(qty), abs(new)) * (1 if qty > 0 else -1)
+            h["realized"] += closed * MULTIPLIER * (tx["price"] - h["price"])
+            if abs(new) > abs(qty):
+                h["price"] = tx["price"]
+        h["qty"] = qty + new
+    return out
+
+
+def value(market, trade, txs, date):
+    """A trade as of `date`: open legs with marks, realised and open P&L, and Greeks."""
+    legs, realized, unrealized = [], 0.0, 0.0
+    greeks = dict.fromkeys(GREEKS, 0.0)
+    for h in holdings(txs).values():
+        realized += h.pop("realized")
+        if not h["qty"]:
+            continue
+        m = market.mark(h, date)
+        pnl = h["qty"] * MULTIPLIER * (m["price"] - h["price"])
+        if m["source"] == "settled":
+            realized += pnl
+            continue
+        unrealized += pnl
+        for g in GREEKS:
+            greeks[g] += h["qty"] * MULTIPLIER * m[g]
+        legs.append({**h, "mark": m["price"], "iv": m["iv"], "delta": m["delta"], "source": m["source"], "pnl": pnl})
+    fees = sum(t["fee"] for t in txs)
+    legs.sort(key=lambda l: (l["expiry"] or "", l["strike"] or 0, l["type"]))
+    return {"id": trade["id"], "symbol": trade["symbol"], "name": trade["name"], "open_date": txs[0]["date"],
+            "last_date": txs[-1]["date"], "status": "open" if legs else "closed", "legs": legs, "fees": fees,
+            "realized": realized, "unrealized": unrealized, "pnl": realized + unrealized - fees, "greeks": greeks}
+
+
+def list_trades(con, symbol, date):
+    market, out = Market(con, symbol), []
     market.require_date(date)
-    if pos["close_date"]:
-        raise MarketError(f"Position was already closed on {pos['close_date']}.")
-    if date < pos["open_date"]:
-        raise MarketError("Cannot close a position before it was opened.")
-    legs = json.loads(pos["legs"])
-    marks = [market.mark(l, date) for l in legs]
-    prices = [fill_price(m, -1 if l["qty"] > 0 else 1, slippage) for l, m in zip(legs, marks)]
-    live = [l for l, m in zip(legs, marks) if m["source"] != "settled"]
-    con.execute("UPDATE positions SET close_date=?, close_prices=?, close_fee=? WHERE id=?",
-                (date, json.dumps(prices), commission * option_contracts(live), pid))
+    for trade in con.execute("SELECT * FROM trades WHERE symbol=? ORDER BY id DESC", (symbol,)).fetchall():
+        txs = transactions(con, trade["id"], date)
+        if txs:
+            out.append({**value(market, trade, txs, date), "transactions": txs})
+    return out
+
+
+def execute(con, symbol, date, legs, trade_id=None, name="Custom", slippage=0.5, commission=0.65):
+    """Trade `legs` on `date`: an adjustment to an existing trade, or a new trade. Returns its id."""
+    held, batch = set(), 1
+    if trade_id is not None:
+        symbol = _trade(con, trade_id)["symbol"]
+        txs = transactions(con, trade_id)
+        if date < txs[-1]["date"]:
+            raise MarketError(f"This trade was already changed on {txs[-1]['date']}. Move to that date or later, "
+                              "or undo the later change first.")
+        held = {k for k, h in holdings(txs).items() if h["qty"]}
+        batch = txs[-1]["batch"] + 1
+    market = Market(con, symbol)
+    market.require_date(date)
+    legs = merge(legs)
+    if not legs:
+        raise MarketError("Add at least one leg.")
+    filled = fill_legs(market, date, legs, slippage, held)
+    if trade_id is None:
+        trade_id = con.execute("INSERT INTO trades (symbol, name) VALUES (?,?)", (symbol, name)).lastrowid
+    con.executemany(
+        "INSERT INTO transactions (trade_id,batch,date,type,expiry,strike,qty,price,fee) VALUES (?,?,?,?,?,?,?,?,?)",
+        [(trade_id, batch, date, l["type"], l["expiry"], l["strike"], l["qty"], l["price"],
+          commission * option_contracts([l])) for l in filled])
+    con.commit()
+    return trade_id
+
+
+def undo(con, tid):
+    """Remove the trade's most recent batch of transactions, and the trade itself if nothing is left."""
+    _trade(con, tid)
+    con.execute("DELETE FROM transactions WHERE trade_id=? AND batch="
+                "(SELECT MAX(batch) FROM transactions WHERE trade_id=?)", (tid, tid))
+    if not transactions(con, tid):
+        con.execute("DELETE FROM trades WHERE id=?", (tid,))
     con.commit()
 
 
-def value(market, pos, date):
-    """Position state as of `date`: status, P&L, Greeks and per-leg marks."""
-    legs = json.loads(pos["legs"])
-    closed = bool(pos["close_date"]) and date >= pos["close_date"]
-    marks = [market.mark(l, date) for l in legs]
-    if closed:
-        zero = dict.fromkeys(GREEKS, 0.0)
-        marks = [{**m, **zero, "price": p, "source": "closed"} for m, p in zip(marks, json.loads(pos["close_prices"]))]
-    rows = [{**l, "entry": l["price"], "mark": m["price"], "iv": m["iv"], "source": m["source"],
-             "pnl": l["qty"] * MULTIPLIER * (m["price"] - l["price"])} for l, m in zip(legs, marks)]
-    fees = pos["open_fee"] + (pos["close_fee"] if closed else 0.0)
-    status = "closed" if closed else "expired" if all(m["source"] == "settled" for m in marks) else "open"
-    return {"id": pos["id"], "symbol": pos["symbol"], "name": pos["name"], "open_date": pos["open_date"],
-            "close_date": pos["close_date"] if closed else None, "status": status, "legs": rows, "fees": fees,
-            "cost": sum(l["qty"] * MULTIPLIER * l["price"] for l in legs),
-            "pnl": sum(r["pnl"] for r in rows) - fees,
-            "greeks": {g: sum(l["qty"] * MULTIPLIER * m[g] for l, m in zip(legs, marks)) for g in GREEKS}}
+def delete(con, tid):
+    con.execute("DELETE FROM transactions WHERE trade_id=?", (tid,))
+    con.execute("DELETE FROM trades WHERE id=?", (tid,))
+    con.commit()
 
 
-def list_positions(con, symbol, date):
-    market = Market(con, symbol)
-    market.require_date(date)
-    rows = con.execute("SELECT * FROM positions WHERE symbol=? AND open_date<=? ORDER BY open_date DESC, id DESC",
-                       (symbol, date))
-    return [value(market, p, date) for p in rows]
-
-
-def history(con, pid, date):
-    """Daily P&L from open to `date` (or to the close/last expiry if earlier)."""
-    pos = _get(con, pid)
-    market, out = Market(con, pos["symbol"]), []
+def history(con, tid, date):
+    """Daily P&L from the first transaction to `date`, or to the day the trade was finished."""
+    trade = _trade(con, tid)
+    market, txs, out = Market(con, trade["symbol"]), transactions(con, tid, date), []
+    if not txs:
+        return out
     for d in market.dates:
-        if pos["open_date"] <= d <= date:
-            v = value(market, pos, d)
+        if txs[0]["date"] <= d <= date:
+            v = value(market, trade, [t for t in txs if t["date"] <= d], d)
             out.append([d, v["pnl"]])
-            if v["status"] != "open":
+            if v["status"] == "closed" and d >= txs[-1]["date"]:
                 break
     return out

@@ -5,16 +5,28 @@ implied volatility and dealer gamma exposure from the same data. Everything runs
 
 ## Start
 
-Needs Python 3.10 or newer.
+Needs Python 3.12 or newer for Theta Data (3.10 for everything else).
 
 ```bash
 cd options-trading-simulator
-python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-python -m ots
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt -r requirements-theta.txt -r requirements-app.txt
+.venv/bin/python -m ots app
 ```
 
-Open http://127.0.0.1:8000 (if that port is taken, start with `python -m ots serve --port 8010`). With no data yet, choose **Load sample data** to get a made-up symbol, DEMO.
+This opens the simulator in its own window. On a Mac, `.venv/bin/python -m ots install-app` puts a double-clickable
+**Options Simulator** on the Desktop. It runs this folder, so run the command again if you move the folder.
+
+To use a browser instead, run `python -m ots` and open http://127.0.0.1:8000 (`python -m ots serve --port 8010` for
+another port). With no data yet, choose **Load sample data** on the Data tab to get a made-up symbol, DEMO.
+
+## Explorer
+
+1. Pick a date, then load a strategy or click prices in the chain. Nothing is traded yet.
+2. Watch the risk graph while you change strikes, expiries and quantities, or move the date and volatility sliders.
+3. **Open trade**, then step the date forward (`+1`, or the `[` and `]` keys).
+4. Adjust: **Close** or **Roll** a leg, or click more prices. The graph shows the result before you execute it.
+   **Undo last change** takes back the latest execution.
 
 ## Theta Data and Massive
 
@@ -66,12 +78,14 @@ If a provider's columns are not recognised, add their names to `ALIASES` or `QUO
   Your provider's IV is used only where no solution exists. American early exercise is ignored.
 - **Gamma exposure:** gamma x open interest x 100 x spot² x 1%, calls positive and puts negative. This assumes
   dealers are long calls and short puts, a common convention that the data cannot confirm.
-- **Positions:** fills fall between mid (0) and the far side of the market (1). Expired options settle in cash at
+- **Trades:** fills fall between mid (0) and the far side of the market (1). Expired options settle in cash at
   intrinsic value. Contracts with no quote on a date are valued with their last known IV and marked `*`.
+- **Risk graph:** IVs stay with their strikes as the price moves, and the volatility slider shifts them all equally.
+  Chance of profit is at the first expiry, from a lognormal distribution with the 30-day IV.
 - **Backtests:** entries, exits and fills use the same daily snapshot, so a stop can fill past its level. IV rank
   uses past data only. A trade closes in full when its first leg expires.
 
-Not modelled: margin, early assignment, dividends on shares, interest on cash.
+Data is one snapshot per day, so trades step day by day, not intraday. Not modelled: margin, early assignment, dividends on shares, interest on cash.
 
 ## Development
 
