@@ -61,7 +61,9 @@ def massive_closes(symbol, start, end):
     """Daily closes, not split-adjusted, as {ISO date: close}."""
     ticker = urllib.parse.quote("I:" + INDEX[symbol] if symbol in INDEX else symbol)
     data = massive_get(f"{MASSIVE}/v2/aggs/ticker/{ticker}/range/1/day/{start}/{end}?adjusted=false&limit=50000")
-    return {dt.datetime.fromtimestamp(r["t"] / 1000, NEW_YORK).date().isoformat(): r["c"]
+    # Daily bars are stamped at the start of the day, seen at midnight UTC. The UTC date is right for that
+    # and for midnight New York too; converting to New York time would give the day before.
+    return {dt.datetime.fromtimestamp(r["t"] / 1000, dt.timezone.utc).date().isoformat(): r["c"]
             for r in data.get("results") or []}
 
 

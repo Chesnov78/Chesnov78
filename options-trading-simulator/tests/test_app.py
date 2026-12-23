@@ -297,6 +297,13 @@ def test_massive_snapshot_pages_and_import(monkeypatch, tmp_path):
     assert c.execute("SELECT date, spot FROM daily").fetchone()[:] == ("2025-12-12", 101)
 
 
+@pytest.mark.parametrize("hour", [0, 4, 5])  # midnight UTC, and midnight New York in summer and winter
+def test_massive_closes_land_on_their_own_day(monkeypatch, hour):
+    stamp = dt.datetime(2026, 12, 21, hour, tzinfo=dt.timezone.utc).timestamp() * 1000
+    monkeypatch.setattr(providers, "massive_get", lambda url: {"results": [{"t": stamp, "c": 731.48}]})
+    assert providers.massive_closes("SPY", "2026-12-21", "2026-12-21") == {"2026-12-21": 731.48}
+
+
 def test_massive_key_only_goes_to_massive(monkeypatch):
     monkeypatch.setenv("MASSIVE_API_KEY", "secret")
     with pytest.raises(providers.ProviderError, match="unexpected site"):
