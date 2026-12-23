@@ -30,6 +30,21 @@ another port). With no data yet, choose **Load sample data** on the Data tab to 
 4. Adjust: **Close** or **Roll** a leg, or click more prices. The graph shows the result before you execute it.
    **Undo last change** takes back the latest execution.
 
+## Margin
+
+The Explorer shows the account equity a position ties up, before you open it, and **Price slices** shows how that
+grows if the price moves. Two estimates are given:
+
+- **Reg T** (strategy margin): an uncovered short option needs 15% of the underlying's value for broad indexes and 20%
+  for everything else, less the amount it is out of the money, but at least 10%. A spread needs its largest loss. For a
+  short put and call, only the larger side counts. Shares need 50%. Change the percentage with **Naked margin %**.
+- **Portfolio margin:** the largest loss today across a range of price moves, with IV unchanged: −8% to +6% for large
+  indexes and their funds, ±10% for small caps, ±15% for the rest. Not available for VIX.
+
+In a backtest, a trade is skipped when the account cannot cover its margin. Results show margin in use, P&L against
+it, and the days the account fell short. No forced sale is simulated. Brokers can set higher requirements and change
+them at any time, so check yours before trading.
+
 ## ATR and exposure maps
 
 - **ATR** tab: the average true range over 45 trading days (adjustable), compared with implied volatility. It lists
@@ -109,7 +124,7 @@ If a provider's columns are not recognised, add their names to `ALIASES` or `QUO
   interest published that morning, so it does not see positions opened during the day. Backtests, IV rank and
   realised volatility use daily closes.
 
-All expiries settle at the closing price. Real monthly SPX options settle on that morning's opening prices. Not modelled: margin, early assignment, dividends on shares, interest on cash.
+All expiries settle at the closing price. Real monthly SPX options settle on that morning's opening prices. Not modelled: early assignment, dividends on shares, interest on cash.
 
 ## Development
 

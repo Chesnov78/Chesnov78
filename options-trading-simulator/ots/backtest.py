@@ -1,20 +1,23 @@
 """Rule-based backtests on the stored end-of-day chains.
 
 Signals and fills use the same end-of-day snapshot. Exits are checked once per day, so
-a stop can fill beyond its level. Margin, assignment and interest on cash are not modelled.
+a stop can fill beyond its level. A trade is opened only if the account's equity covers the estimated margin of
+everything open. Falling short later is counted but forces no sale. Assignment and interest on cash are not modelled.
 """
 from collections import Counter
 
 import numpy as np
 
+from . import margin
 from .analytics import MULTIPLIER, vol_history
 from .market import Market, MarketError, days_between, fill_price
-from .portfolio import fill_legs, option_contracts
+from .portfolio import fill_legs, merge, option_contracts
 from .strategies import resolve
 
 DEFAULTS = {
     "dte": 45, "contracts": 1, "every": 5, "max_open": 3, "profit_target": 50, "stop_loss": 200, "exit_dte": 21,
     "slippage": 0.5, "commission": 0.65, "capital": 100_000, "min_iv_rank": None, "max_iv_rank": None, "gex": "any",
+    "margin": "regt", "margin_rate": None,
 }
 
 
@@ -55,7 +58,13 @@ def run(con, symbol, specs, start=None, end=None, **options):
         raise MarketError("Not enough days of data in that range.")
     hist = vol_history(con, symbol).set_index("date")
     realized, open_trades, trades, equity, skipped = 0.0, [], [], [], Counter()
-    last_entry = None
+    last_entry, required = None, []
+
+    def requirement(legs, date):
+        found = margin.position(market, date, merge(legs), cfg["margin_rate"])[cfg["margin"]]
+        if found is None:
+            raise MarketError(f"Portfolio margin is not available for {symbol}. Use strategy margin.")
+        return found
 
     for i, date in enumerate(dates):
         final, still_open, unrealized = i == len(dates) - 1, [], 0.0
@@ -74,8 +83,10 @@ def run(con, symbol, specs, start=None, end=None, **options):
             pnl -= tr["fees"] + cfg["commission"] * option_contracts(live)
             realized += pnl
             trades.append({"entry": tr["entry"], "exit": date, "days": days_between(tr["entry"], date),
-                           "legs": tr["legs"], "cost": tr["cost"], "pnl": pnl, "reason": reason})
+                           "legs": tr["legs"], "cost": tr["cost"], "margin": tr["margin"], "pnl": pnl, "reason": reason})
         open_trades = still_open
+        held = [l for tr in open_trades for l in tr["legs"]]
+        used = requirement(held, date)
 
         due = last_entry is None or i - last_entry >= cfg["every"]
         if due and not final and len(open_trades) < cfg["max_open"]:
@@ -86,23 +97,40 @@ def run(con, symbol, specs, start=None, end=None, **options):
                                      cfg["slippage"])
                 except MarketError as e:
                     block = str(e)
-            if block:
-                skipped[block] += 1
-            else:
+            if not block:
                 expiries = [l["expiry"] for l in legs if l["type"] != "S"]
                 if not expiries:
                     raise MarketError("A strategy needs at least one option leg.")
                 cost = sum(l["qty"] * MULTIPLIER * l["price"] for l in legs)
                 fees = cfg["commission"] * option_contracts(legs)
-                open_trades.append({"entry": date, "legs": legs, "front": min(expiries), "cost": cost,
-                                    "basis": abs(cost), "fees": fees})
                 mids = [market.mark(l, date)["price"] for l in legs]
-                unrealized += sum(l["qty"] * MULTIPLIER * (m - l["price"]) for l, m in zip(legs, mids)) - fees
-                last_entry = i
+                slip = sum(l["qty"] * MULTIPLIER * (m - l["price"]) for l, m in zip(legs, mids)) - fees
+                after = requirement([*held, *legs], date)
+                if after > cfg["capital"] + realized + unrealized + slip:
+                    block = "Not enough capital for the margin"
+            if block:
+                skipped[block] += 1
+            else:
+                open_trades.append({"entry": date, "legs": legs, "front": min(expiries), "cost": cost,
+                                    "basis": abs(cost), "fees": fees, "margin": requirement(legs, date) if held else after})
+                unrealized += slip
+                used, last_entry = after, i
         equity.append(cfg["capital"] + realized + unrealized)
+        required.append(used)
 
-    return {"dates": dates, "equity": equity, "trades": trades, "stats": stats(np.array(equity), trades, cfg["capital"]),
+    return {"dates": dates, "equity": equity, "margin": required, "trades": trades,
+            "stats": {**stats(np.array(equity), trades, cfg["capital"]),
+                      **margin_stats(np.array(equity), np.array(required), cfg["capital"])},
             "skipped": dict(skipped)}
+
+
+def margin_stats(equity, required, capital):
+    """How much of the account the strategy tied up, and what it earned on that."""
+    busy = required[required > 0]
+    average = float(busy.mean()) if len(busy) else None
+    return {"avg_margin": average, "peak_margin": float(required.max()),
+            "return_on_margin": float((equity[-1] - capital) / average * 100) if average else None,
+            "short_days": int((required > equity).sum())}
 
 
 def stats(equity, trades, capital):

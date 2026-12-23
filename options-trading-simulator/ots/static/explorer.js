@@ -30,7 +30,7 @@ export async function explorerTab(ctx) {
     return render();
   };
   const pick = id => { x.trade = id; x.pending = []; x.days = x.shift = 0; x.name = "Custom"; render(); };
-  const scenario = () => ({ ...here(), trade_id: x.trade, legs: x.pending, slippage: state.slippage, commission: state.commission, days: x.days, iv_shift: x.shift / 100, width: x.width / 100 });
+  const scenario = () => ({ ...here(), trade_id: x.trade, legs: x.pending, slippage: state.slippage, commission: state.commission, margin_rate: ctx.marginRate(), days: x.days, iv_shift: x.shift / 100, width: x.width / 100 });
 
   // ---- trades bar
   const bar = card(null, null, h("div", { class: "row" },
@@ -85,7 +85,7 @@ export async function explorerTab(ctx) {
     strikes.length ? chainBox : h("div", { class: "empty" }, "No unexpired options on this date."));
 
   // ---- risk graph: only this part refreshes while a slider moves
-  const tiles = h("div", { class: "tiles" }), graph = h("div", {}), greekBox = h("div", {}), below = h("div", {}), problem = h("div", {});
+  const tiles = h("div", { class: "tiles" }), marginBox = h("div", {}), graph = h("div", {}), greekBox = h("div", {}), below = h("div", {}), problem = h("div", {});
   const daysOut = h("output", {}), shiftOut = h("output", {});
   const daysIn = h("input", { type: "range", min: 0, max: 1, step: 1, "aria-label": "Days forward" });
   const shiftIn = h("input", { type: "range", min: -15, max: 30, step: .5, "aria-label": "Volatility change in points" });
@@ -106,6 +106,11 @@ export async function explorerTab(ctx) {
     tiles.replaceChildren(tile("P&L now", usd(a.pnl), signClass(a.pnl)), ...GREEKS.map(([g, n]) => tile(n, num(a.greeks[g], g === "gamma" ? 2 : 1))),
       tile("Max profit" + est, a.max_profit == null ? "Unlimited" : usd(a.max_profit)), tile("Max loss" + est, a.max_loss == null ? "Unlimited" : usd(a.max_loss)),
       tile("Breakeven" + est, a.breakevens.map(b => num(b)).join(" / ") || "–"), tile("Chance of profit", a.prob == null ? "–" : pct(a.prob, 0)));
+    const m = a.margin, big = Math.max(m.regt, m.portfolio ?? 0) > 0, move = v => `${v > 0 ? "+" : "−"}${num(Math.abs(v) * 100, 0)}%`;
+    marginBox.replaceChildren(...(big ? [h("div", { class: "tiles", style: "margin-bottom:6px" }, tile("Margin (Reg T)", usd(m.regt)), tile("Portfolio margin", m.portfolio == null ? "–" : usd(m.portfolio)),
+      tile("Max profit / margin", a.max_profit == null ? "Unlimited" : a.max_profit > 0 && m.regt > 0 ? num(a.max_profit / m.regt * 100, 1) + "%" : "–"),
+      a.account && tile("Margin, all trades", usd(a.account.regt)), a.account?.portfolio != null && tile("Portfolio, all trades", usd(a.account.portfolio))),
+      h("p", { class: "sub" }, `Estimated account equity this ties up. Uncovered shorts use ${num(a.margin_rate * 100, 0)}% of the underlying${a.stress ? `; portfolio margin tests moves of ${move(a.stress[0])} to ${move(a.stress[1])}` : ""}. Your broker may ask for more.`)] : []));
     const pts = ys => a.x.map((v, i) => [v, ys[i]]);
     const sd = a.move ? [{ x: a.spot - a.move, label: "−1 SD" }, { x: a.spot + a.move, label: "+1 SD" }] : [];
     graph.replaceChildren(chart({ xname: "Price", yfmt: v => usd(v), zero: true, height: 360, label: "Risk graph", refs: [{ x: a.spot, label: `Spot ${num(a.spot)}` }, ...sd],
@@ -115,15 +120,15 @@ export async function explorerTab(ctx) {
       chart({ xname: "Price", yfmt: v => num(v, x.greek === "gamma" ? 2 : 1), zero: true, height: 150, label: x.greek, refs: [{ x: a.spot, label: "Spot" }], series: [{ name: GREEKS.find(g => g[0] === x.greek)[1], color: COLORS.scenario, points: pts(a.along[x.greek]) }] }));
     drawGreek();
     const money = v => h("td", { class: signClass(v) }, usd(v));
-    below.replaceChildren(table(["Move", "Price", "Today", "Scenario", "At expiry", "Delta", "Gamma", "Theta", "Vega"], a.slices.map(s =>
-      [`${s.pct > 0 ? "+" : s.pct < 0 ? "−" : ""}${Math.abs(s.pct)}%`, num(s.price), money(s.today), money(s.scenario), money(s.expiry), num(s.delta, 1), num(s.gamma), num(s.theta, 1), num(s.vega, 1)])));
+    below.replaceChildren(table(["Move", "Price", "Today", "Scenario", "At expiry", "Margin", "Delta", "Gamma", "Theta", "Vega"], a.slices.map(s =>
+      [`${s.pct > 0 ? "+" : s.pct < 0 ? "−" : ""}${Math.abs(s.pct)}%`, num(s.price), money(s.today), money(s.scenario), money(s.expiry), usd(s.margin), num(s.delta, 1), num(s.gamma), num(s.theta, 1), num(s.vega, 1)])));
     drawPending(a.pending);
   };
   const slide = () => { clearTimeout(timer); timer = setTimeout(refresh, 40); };
   daysIn.addEventListener("input", () => { x.days = +daysIn.value; slide(); });
   shiftIn.addEventListener("input", () => { x.shift = +shiftIn.value; slide(); });
 
-  const risk = card("Risk graph", null, problem, tiles, graph,
+  const risk = card("Risk graph", null, problem, tiles, marginBox, graph,
     h("div", { class: "sliders" }, h("label", {}, h("span", {}, "Days forward ", daysOut), daysIn), h("label", {}, h("span", {}, "Volatility ", shiftOut), shiftIn),
       field("Price range ±%", numberInput(x.width, v => { x.width = Math.min(90, Math.max(1, v ?? 12)); refresh(); }, { min: 1, max: 90 })),
       h("button", { onclick: () => { x.days = 0; x.shift = 0; shiftIn.value = 0; refresh(); } }, "Reset")),
@@ -181,5 +186,5 @@ export async function explorerTab(ctx) {
   drawPending(null);
   await refresh();
   return [bar, h("div", { class: "explorer" }, risk, h("div", { class: "stack" }, chain, ticket)), ...extra,
-    card("Price slices", "P&L and Greeks if the price moves. Greeks are for the scenario set by the sliders.", below)];
+    card("Price slices", "P&L, margin (Reg T) and Greeks if the price moves. Margin and Greeks are for the scenario set by the sliders.", below)];
 }

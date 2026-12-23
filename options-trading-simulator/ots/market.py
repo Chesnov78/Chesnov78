@@ -84,7 +84,8 @@ class Market:
     def mark(self, leg, date):
         """Mark one leg: price, bid, ask, iv, Greeks and where the price came from."""
         spot = self.spot_asof(date)
-        flat = {"bid": None, "ask": None, "iv": None, "gamma": 0.0, "theta": 0.0, "vega": 0.0, "delta": 0.0}
+        flat = {"bid": None, "ask": None, "iv": None, "gamma": 0.0, "theta": 0.0, "vega": 0.0, "delta": 0.0,
+                "r": 0.0, "q": 0.0}
         if leg["type"] == "S":
             return {**flat, "price": spot, "delta": 1.0, "source": "spot"}
         is_call = leg["type"] == "C"
@@ -93,7 +94,7 @@ class Market:
             return {**flat, "price": settle, "source": "settled"}
         row = self._quote(leg, date)
         if row:
-            return {**{g: row[g] or 0.0 for g in GREEKS}, "price": row["mid"], "bid": row["bid"],
+            return {**{g: row[g] or 0.0 for g in (*GREEKS, "r", "q")}, "price": row["mid"], "bid": row["bid"],
                     "ask": row["ask"], "iv": row["iv"], "source": "quote"}
         # The contract was not quoted then: reprice with its IV at the last close that has one.
         last = self.con.execute(
@@ -103,5 +104,5 @@ class Market:
         if not last:
             return {**flat, "price": float(pricing.intrinsic(spot, leg["strike"], is_call)), "source": "intrinsic"}
         args = (spot, leg["strike"], years_between(date, leg["expiry"]), last["r"], last["q"], last["iv"], is_call)
-        return {**flat, "price": float(pricing.price(*args)), "iv": last["iv"],
+        return {**flat, "price": float(pricing.price(*args)), "iv": last["iv"], "r": last["r"], "q": last["q"],
                 **{g: float(v) for g, v in pricing.greeks(*args).items()}, "source": "model"}

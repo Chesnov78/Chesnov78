@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from ots import analytics, backtest, demo, desktop, intraday, portfolio, pricing, providers, ranges, risk
+from ots import analytics, backtest, demo, desktop, intraday, margin, portfolio, pricing, providers, ranges, risk
 from ots.db import connect
 from ots.importer import ImportError_, import_file, normalize
 from ots.market import Market, MarketError
@@ -293,6 +293,78 @@ def test_costs_reduce_pnl_and_filters_block(con):
     assert paid["stats"]["total_pnl"] < free["stats"]["total_pnl"]
     none = backtest.run(con, "DEMO", legs, dte=30, min_iv_rank=0, end=Market(con, "DEMO").dates[40])
     assert not none["trades"] and none["skipped"] == {"IV rank not available yet": 40}
+
+
+# ---- margin
+
+def _o(type_, qty, strike, expiry="2026-02-20"):
+    return {"type": type_, "qty": qty, "strike": strike, "expiry": expiry}
+
+
+SHARES = {"type": "S", "qty": 1, "strike": None, "expiry": None}
+
+
+@pytest.mark.parametrize("legs, prices, want", [
+    ([_o("C", 1, 100)], [3], 300),                                              # a long option costs its value
+    ([_o("P", -1, 90)], [1], 1000),                                             # 20% - 10 out of the money
+    ([_o("P", -1, 80)], [.2], 800),                                             # floor: 10% of the strike
+    ([_o("C", -1, 130)], [.2], 1000),                                           # floor: 10% of the price
+    ([_o("P", -1, 5)], [.01], 50),                                              # floor beats cash-secured 4.99
+    ([_o("P", -1, 95), _o("P", 1, 90)], [2, 1], 400),                           # credit spread: width less credit
+    ([_o("P", -1, 95), _o("P", 1, 40)], [2, .1], 1500 + 10),                    # naked is cheaper than the wide spread
+    ([_o("C", 1, 100), _o("C", -1, 105)], [3, 1], 200),                         # debit spread: the debit
+    ([_o("P", 1, 85), _o("P", -1, 90), _o("C", -1, 110), _o("C", 1, 115)], [.5, 1, 1, .5], 400),  # condor: one side
+    ([_o("C", 1, 95), _o("C", -2, 100), _o("C", 1, 105)], [7, 4, 2], 100),      # butterfly: the debit
+    ([_o("P", -1, 95), _o("C", -1, 110)], [2, 1], 1500),                        # strangle: the larger side
+    ([_o("C", -1, 100), _o("C", 1, 100, "2026-03-20")], [3, 5], 200),           # calendar: the debit
+    ([_o("C", -1, 100, "2026-03-20"), _o("C", 1, 100)], [5, 3], 2000 + 300),    # the long ends first: no cover
+    ([_o("C", -2, 105), _o("C", 1, 100)], [1, 3], 1500 + 200),                  # one covered, one uncovered
+    ([SHARES, _o("C", -1, 105)], [100, 1], 4900),                               # covered call: half the shares
+    ([SHARES, _o("C", -1, 90)], [100, 11], 5000 + 500 - 1100),                  # shares count only up to the strike
+    ([{**SHARES, "qty": -1}, _o("P", -1, 95)], [100, 1], 4900),
+])
+def test_strategy_margin(legs, prices, want):
+    assert margin.regt(legs, 100, prices, .20) == pytest.approx(want)
+    scaled = [{**l, "qty": l["qty"] * 7} for l in legs]
+    assert margin.regt(scaled, 100, prices, .20) == pytest.approx(want * 7)
+
+
+def test_portfolio_margin():
+    m = {"iv": .2, "r": 0.0, "q": 0.0}
+    day, span = "2026-01-21", (-.15, .15)
+    leg = _o("P", -1, 95)
+    price = lambda s: float(pricing.price(s, 95, 30 / 365, 0, 0, .2, False))
+    assert margin.portfolio([leg], 100, [m], day, span) == pytest.approx(100 * (price(85) - price(100)))
+    assert margin.portfolio([_o("P", -1, 20)], 100, [m], day, span) == 37.5
+    assert margin.portfolio([SHARES], 100, [m], day, span) == pytest.approx(1500)
+    assert margin.stress_range("SPX") == margin.stress_range("SPY") == (-.08, .06)
+    assert margin.stress_range("RUT") == (-.10, .10) and margin.stress_range("VIX") is None
+    assert (margin.default_rate("SPXW"), margin.default_rate("SPY")) == (.15, .20)
+
+
+def test_margin_in_backtest(con):
+    specs = TEMPLATES["short_put"][1]
+    rich = backtest.run(con, "DEMO", specs, capital=1_000_000)
+    assert len(rich["margin"]) == len(rich["dates"]) and rich["stats"]["short_days"] == 0
+    assert rich["stats"]["peak_margin"] > rich["trades"][0]["margin"] > 0
+    assert rich["margin"][-1] == 0  # everything is closed on the last day
+    one = rich["trades"][0]["margin"]
+    tight = backtest.run(con, "DEMO", specs, capital=one * 1.5)
+    assert tight["skipped"]["Not enough capital for the margin"] and 0 < len(tight["trades"]) < len(rich["trades"])
+    assert not backtest.run(con, "DEMO", specs, capital=one / 2)["trades"]
+    low = backtest.run(con, "DEMO", specs, capital=1_000_000, margin="portfolio")
+    assert [t["pnl"] for t in low["trades"]] == [t["pnl"] for t in rich["trades"]]
+    assert low["stats"]["avg_margin"] != rich["stats"]["avg_margin"]
+
+
+def test_margin_of_a_spread_on_the_risk_graph(con):
+    m = Market(con, "DEMO")
+    d = m.dates[10]
+    legs = portfolio.fill_legs(m, d, resolve(m, d, TEMPLATES["bull_put_spread"][1], 30), 0)
+    p = risk.analyze(m, d, [], legs)
+    assert margin.position(m, d, legs)["regt"] == pytest.approx(-p["max_loss"])
+    naked = risk.analyze(m, d, [], legs[:1])["slices"]
+    assert naked[0]["margin"] > naked[5]["margin"] > naked[-1]["margin"]  # a fall raises a short put's margin
 
 
 # ---- ATR and exposure

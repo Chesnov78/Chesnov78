@@ -5,7 +5,7 @@ import { columns, grid, START_VIEW } from "./map3d.js";
 
 const $ = id => document.getElementById(id);
 const state = { symbols: [], symbol: null, date: null, tab: "data", x: null, strategies: [],
-  slippage: 0.5, commission: 0.65, maxDte: "", metric: "gamma", flat: false, view: START_VIEW(), atrDays: 45, atrExpiry: null, smiles: [], bt: null, runs: [] };
+  slippage: 0.5, commission: 0.65, marginRate: null, maxDte: "", metric: "gamma", flat: false, view: START_VIEW(), atrDays: 45, atrExpiry: null, smiles: [], bt: null, runs: [] };
 const COLORS = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)"];
 
 async function api(path, { method = "GET", body, form, ...query } = {}) {
@@ -45,7 +45,9 @@ const select = (options, value, onchange) => {
 };
 const costFields = () => [
   field("Fill (0 mid – 1 full spread)", numberInput(state.slippage, v => { state.slippage = v ?? 0.5; render(); }, { min: 0, max: 1, step: .1 })),
-  field("Commission / contract", numberInput(state.commission, v => state.commission = v ?? 0, { min: 0, step: .05 }))];
+  field("Commission / contract", numberInput(state.commission, v => state.commission = v ?? 0, { min: 0, step: .05 })),
+  field("Naked margin %", numberInput(state.marginRate, v => { state.marginRate = v == null ? null : Math.min(100, Math.max(10, v)); render(); }, { min: 10, max: 100, step: 1, placeholder: "auto", title: "Share of the underlying's value your broker asks for an uncovered short option. Blank uses 15% for broad indexes and 20% for everything else." }))];
+const marginRate = () => state.marginRate == null ? null : state.marginRate / 100;
 
 // ---- clock: the simulated "today" every screen is evaluated at
 
@@ -243,7 +245,7 @@ async function gammaTab() {
 
 const copyLegs = id => structuredClone(state.strategies.find(t => t.id === id).legs);
 async function backtestTab() {
-  const b = state.bt ??= { strategy: "bull_put_spread", legs: copyLegs("bull_put_spread"), start: null, end: null, dte: 45, contracts: 1, every: 5, max_open: 3, profit_target: 50, stop_loss: 200, exit_dte: 21, capital: 100000, min_iv_rank: null, max_iv_rank: null, gex: "any" };
+  const b = state.bt ??= { strategy: "bull_put_spread", legs: copyLegs("bull_put_spread"), start: null, end: null, dte: 45, contracts: 1, every: 5, max_open: 3, profit_target: 50, stop_loss: 200, exit_dte: 21, capital: 100000, margin: "regt", min_iv_rank: null, max_iv_rank: null, gex: "any" };
   b.start ??= dates()[0]; b.end ??= dates().at(-1);
   const n = (label, key, attrs) => field(label, numberInput(b[key], v => b[key] = v, attrs));
   const legRow = (l, i) => [select([["C", "Call"], ["P", "Put"], ["S", "100 shares"]], l.type, v => { l.type = v; if (v !== "S") l.by ??= "atm"; render(); }),
@@ -256,10 +258,10 @@ async function backtestTab() {
     if (!b.legs.length) throw new Error("Add at least one leg.");
     const { strategy, ...body } = b;
     $("main").classList.add("busy");
-    const r = await api("backtest", { method: "POST", body: { ...body, legs: b.legs.map(l => ({ by: "atm", value: 0, ...l })), symbol: state.symbol, slippage: state.slippage, commission: state.commission } });
+    const r = await api("backtest", { method: "POST", body: { ...body, legs: b.legs.map(l => ({ by: "atm", value: 0, ...l })), symbol: state.symbol, slippage: state.slippage, commission: state.commission, margin_rate: marginRate() } });
     const base = state.strategies.find(t => t.id === strategy);
     const edited = JSON.stringify(base.legs) !== JSON.stringify(b.legs);
-    const filters = [b.min_iv_rank != null && `IVR≥${b.min_iv_rank}`, b.max_iv_rank != null && `IVR≤${b.max_iv_rank}`, b.gex !== "any" && `${b.gex} gamma`].filter(Boolean).join(", ");
+    const filters = [b.min_iv_rank != null && `IVR≥${b.min_iv_rank}`, b.max_iv_rank != null && `IVR≤${b.max_iv_rank}`, b.gex !== "any" && `${b.gex} gamma`, b.margin === "portfolio" && "portfolio margin"].filter(Boolean).join(", ");
     const slot = [0, 1, 2, 3].find(i => !state.runs.some(q => q.slot === i)) ?? state.runs[0].slot;
     state.runs = state.runs.filter(q => q.slot !== slot);
     state.runs.push({ ...r, slot, name: `${base.name}${edited ? " (edited)" : ""}, ${b.dte}d${filters ? ", " + filters : ""}` });
@@ -271,27 +273,29 @@ async function backtestTab() {
       n("Days to expiry", "dte", { min: 1 }), n("Contracts", "contracts", { min: 1 }), n("Enter every N days", "every", { min: 1 }), n("Max open", "max_open", { min: 1 }), n("Starting capital", "capital", { min: 1, style: "width:110px" })),
     h("div", { style: "margin:12px 0" }, table(["Leg", "Quantity", "Strike by", "Value", "Expiry ×", ""], b.legs.map(legRow)), h("button", { style: "margin-top:8px", onclick: () => { b.legs.push({ type: "C", qty: 1, by: "delta", value: .3 }); render(); } }, "Add leg")),
     h("div", { class: "row" }, n("Profit target %", "profit_target", { min: 0 }), n("Stop loss %", "stop_loss", { min: 0 }), n("Exit at days left", "exit_dte", { min: 0 }), n("Min IV rank", "min_iv_rank", { min: 0, max: 100 }), n("Max IV rank", "max_iv_rank", { min: 0, max: 100 }),
-      field("Dealer gamma", select([["any", "Any"], ["positive", "Positive only"], ["negative", "Negative only"]], b.gex, v => b.gex = v)), ...costFields(), h("button", { class: "primary", onclick: run }, "Run backtest")),
-    h("p", { class: "sub", style: "margin:10px 0 0" }, "Profit target and stop are percentages of the premium paid or received at entry. Leave blank to switch off."))];
+      field("Dealer gamma", select([["any", "Any"], ["positive", "Positive only"], ["negative", "Negative only"]], b.gex, v => b.gex = v)), field("Margin rules", select([["regt", "Strategy (Reg T)"], ["portfolio", "Portfolio"]], b.margin, v => b.margin = v)), ...costFields(), h("button", { class: "primary", onclick: run }, "Run backtest")),
+    h("p", { class: "sub", style: "margin:10px 0 0" }, "Profit target and stop are percentages of the premium paid or received at entry. Leave blank to switch off. A trade is skipped when the account cannot cover its margin."))];
   if (!state.runs.length) return out;
   const runs = [...state.runs].sort((x, y) => x.slot - y.slot), last = state.runs.at(-1);
   const st = f => runs.map(f);
   const row = (name, f, cls) => [name, ...runs.map(r => h("td", { class: cls ? signClass(cls(r.stats)) : "" }, f(r.stats)))];
-  out.push(card("Results", "Profit and loss after commissions. Margin and early assignment are not modelled.",
+  out.push(card("Results", "Profit and loss after commissions, on past data. This is not a forecast. Margin is an estimate; early assignment is not modelled.",
     chart({ dates: true, zero: true, yfmt: v => usd(v), series: runs.map(r => ({ name: r.name, color: COLORS[r.slot], points: r.dates.map((d, i) => [d, r.equity[i] - (r.equity.at(-1) - r.stats.total_pnl)]) })) }),
     h("div", { style: "margin-top:12px" }, table(["", ...st(r => r.name)], [
       row("Total P&L", q => usd(q.total_pnl), q => q.total_pnl), row("Return on capital", q => num(q.return_pct, 1) + "%"), row("Trades", q => q.trades), row("Win rate", q => q.win_rate == null ? "–" : num(q.win_rate, 0) + "%"),
-      row("Average win", q => usd(q.avg_win)), row("Average loss", q => usd(q.avg_loss)), row("Worst trade", q => usd(q.worst_trade)), row("Profit factor", q => num(q.profit_factor)), row("Max drawdown", q => usd(q.max_drawdown)), row("Sharpe ratio", q => num(q.sharpe))])),
+      row("Average win", q => usd(q.avg_win)), row("Average loss", q => usd(q.avg_loss)), row("Worst trade", q => usd(q.worst_trade)), row("Profit factor", q => num(q.profit_factor)), row("Max drawdown", q => usd(q.max_drawdown)), row("Sharpe ratio", q => num(q.sharpe)),
+      row("Average margin", q => usd(q.avg_margin)), row("Peak margin", q => usd(q.peak_margin)), row("P&L / average margin", q => q.return_on_margin == null ? "–" : num(q.return_on_margin, 1) + "%"), row("Days short of margin", q => q.short_days)])),
+    h("h3", {}, "Margin in use"), chart({ dates: true, zero: true, height: 180, yfmt: v => usd(v), label: "Margin in use", series: runs.map(r => ({ name: r.name, color: COLORS[r.slot], points: r.dates.map((d, i) => [d, r.margin[i]]) })) }),
     h("button", { style: "margin-top:10px", onclick: () => { state.runs = []; render(); } }, "Clear results")));
   const skips = Object.entries(last.skipped);
   out.push(card("Trades: " + last.name, skips.length ? "Entries skipped: " + skips.map(([k, v]) => `${k} (${v} days)`).join(", ") + "." : null,
-    last.trades.length ? table(["Entry", "Exit", "Legs", "Reason", "Days", "Entry cost", "P&L"], last.trades.map(t => [t.entry, t.exit, t.legs.map(legText).join(" / "), t.reason, t.days, usd(t.cost), h("td", { class: signClass(t.pnl) }, usd(t.pnl))]), 4) : h("div", { class: "empty" }, "No trades were opened.")));
+    last.trades.length ? table(["Entry", "Exit", "Legs", "Reason", "Days", "Entry cost", "Margin", "P&L", "P&L / margin"], last.trades.map(t => [t.entry, t.exit, t.legs.map(legText).join(" / "), t.reason, t.days, usd(t.cost), usd(t.margin), h("td", { class: signClass(t.pnl) }, usd(t.pnl)), t.margin ? num(t.pnl / t.margin * 100, 1) + "%" : "–"]), 4) : h("div", { class: "empty" }, "No trades were opened.")));
   return out;
 }
 
 // ---- shell
 
-const ctx = { state, api, act, render, card, field, numberInput, select, toast, here, costFields };
+const ctx = { state, api, act, render, card, field, numberInput, select, toast, here, costFields, marginRate };
 const TABS = { explore: ["Explorer", () => explorerTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], range: ["ATR", () => rangeTab(ctx)], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
 function go(tab) { state.tab = tab; render(); }
 function syncClock() {

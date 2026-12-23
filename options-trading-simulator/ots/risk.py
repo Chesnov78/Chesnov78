@@ -4,9 +4,9 @@ from datetime import date as Date, timedelta
 import numpy as np
 from scipy.special import ndtr
 
-from . import pricing
+from . import margin, pricing
 from .analytics import MULTIPLIER
-from .market import GREEKS, days_between, years_between
+from .market import GREEKS, days_between, expired, years_between
 from .portfolio import merge, option_contracts
 
 SLICES = (-10, -5, -3, -2, -1, 0, 1, 2, 3, 5, 10)
@@ -23,7 +23,8 @@ def _inputs(market, leg, date):
     return mark["iv"] or row["iv"], row["r"], row["q"]
 
 
-def analyze(market, date, held, pending, realized=0.0, fees=0.0, commission=0.0, days=0, iv_shift=0.0, width=0.12):
+def analyze(market, date, held, pending, realized=0.0, fees=0.0, commission=0.0, days=0, iv_shift=0.0, width=0.12,
+            margin_rate=None):
     """P&L curves today, in the scenario (`days` later, IV moved by `iv_shift`) and at the first expiry.
 
     held and pending are legs with an entry `price`. IVs stay with their strikes as the price moves.
@@ -80,6 +81,16 @@ def analyze(market, date, held, pending, realized=0.0, fees=0.0, commission=0.0,
         cdf = ndtr((np.log(wide / spot) + sd * sd / 2) / sd)
         prob = float((np.diff(cdf) * ((end[:-1] + end[1:]) / 2 > 0)).sum())
 
+    def needed(price):
+        """Strategy margin if the scenario date arrives with the underlying at `price`."""
+        live, prices = [l for l in legs if not expired(l, when)], []
+        for l, i in zip(legs, inputs):
+            if not expired(l, when):
+                prices.append(price if i is None else float(pricing.price(
+                    price, l["strike"], years_between(when, l["expiry"]), i[1], i[2],
+                    max(i[0] + iv_shift, 0.01) if i[0] else 0.0, l["type"] == "C")))
+        return margin.regt(live, price, prices, margin_rate or margin.default_rate(market.symbol))
+
     at = np.array([spot * (1 + p / 100) for p in SLICES])
     slice_pnl, slice_greeks = curve(at, when, iv_shift, greeks=True)
     slice_now, slice_end = curve(at, date, 0.0), curve(at, front, iv_shift)
@@ -93,6 +104,7 @@ def analyze(market, date, held, pending, realized=0.0, fees=0.0, commission=0.0,
         "breakevens": [float(wide[i] - end[i] * (wide[i + 1] - wide[i]) / (end[i + 1] - end[i])) for i in cross],
         "move": float(spot * sd) or None, "prob": prob,
         "slices": [{"pct": p, "price": float(at[i]), "today": float(slice_now[i]), "scenario": float(slice_pnl[i]),
-                    "expiry": float(slice_end[i]), **{g: float(slice_greeks[g][i]) for g in GREEKS}}
+                    "expiry": float(slice_end[i]), "margin": needed(float(at[i])),
+                    **{g: float(slice_greeks[g][i]) for g in GREEKS}}
                    for i, p in enumerate(SLICES)],
     }

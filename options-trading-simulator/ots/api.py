@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import analytics, backtest, demo, portfolio, providers, ranges, risk
+from . import analytics, backtest, demo, margin, portfolio, providers, ranges, risk
 from .db import connect
 from .importer import ImportError_, import_file
 from .market import Market, MarketError
@@ -83,6 +83,7 @@ class Scenario(Ticket):
     days: int = Field(0, ge=0)
     iv_shift: float = Field(0, ge=-1, le=2)
     width: float = Field(0.12, gt=0, le=0.9)
+    margin_rate: float | None = Field(None, ge=0.1, le=1)
 
 
 class Resolve(BaseModel):
@@ -110,6 +111,8 @@ class Backtest(BaseModel):
     min_iv_rank: float | None = Field(None, ge=0, le=100)
     max_iv_rank: float | None = Field(None, ge=0, le=100)
     gex: Literal["any", "positive", "negative"] = "any"
+    margin: Literal["regt", "portfolio"] = "regt"
+    margin_rate: float | None = Field(None, ge=0.1, le=1)
 
 
 class Download(BaseModel):
@@ -249,13 +252,19 @@ def analyze(s: Scenario, con=Depends(db)):
     """Risk graph of a trade (if given) combined with legs being tried out."""
     market, held, extra = Market(con, s.symbol), [], {}
     market.require_date(s.date)
+    trades = portfolio.list_trades(con, s.symbol, s.date)
+    others = [l for t in trades if t["id"] != s.trade_id for l in t["legs"]]
     if s.trade_id is not None:
-        trade = next((t for t in portfolio.list_trades(con, s.symbol, s.date) if t["id"] == s.trade_id), None)
+        trade = next((t for t in trades if t["id"] == s.trade_id), None)
         if trade:
             held, extra = trade["legs"], {"realized": trade["realized"], "fees": trade["fees"]}
     pending = portfolio.fill_legs(market, s.date, _legs(s), s.slippage, {portfolio.key(l) for l in held})
     return {**risk.analyze(market, s.date, held, pending, commission=s.commission, days=s.days,
-                           iv_shift=s.iv_shift, width=s.width, **extra), "pending": pending}
+                           iv_shift=s.iv_shift, width=s.width, margin_rate=s.margin_rate, **extra), "pending": pending,
+            "margin": margin.position(market, s.date, portfolio.merge([*held, *pending]), s.margin_rate),
+            "account": margin.position(market, s.date, portfolio.merge([*held, *pending, *others]), s.margin_rate)
+            if others else None,
+            "margin_rate": s.margin_rate or margin.default_rate(s.symbol), "stress": margin.stress_range(s.symbol)}
 
 
 @app.get("/api/trades")
