@@ -34,7 +34,8 @@ def run():
     except ImportError:
         raise SystemExit("The window library is missing. Run: pip install -r requirements-app.txt")
     server, url = start_server()
-    webview.create_window("Options Trading Simulator", url, width=1560, height=980, min_size=(900, 600))
+    webview.create_window("Options Trading Simulator", url, width=1560, height=980, min_size=(900, 600),
+                          background_color="#0c1016")
     webview.start()
     server.should_exit = True
 

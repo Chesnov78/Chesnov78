@@ -115,7 +115,7 @@ async function dataTab() {
   });
   const list = h("div", {});
   const renderList = () => list.replaceChildren(state.symbols.length ? table(["Symbol", "From", "To", "Days", "Quotes", "Intraday days", ""], state.symbols.map(q =>
-    [q.symbol, q.dates[0], q.dates.at(-1), num(q.dates.length, 0), num(q.quotes, 0), num(Object.keys(q.times).length, 0), h("button", { onclick: act(async () => {
+    [q.symbol, q.dates[0], q.dates.at(-1), num(q.dates.length, 0), num(q.quotes, 0), num(Object.keys(q.times).length, 0), h("button", { class: "danger", onclick: act(async () => {
       if (!confirm(`Delete all ${q.symbol} data and its trades?`)) return;
       await api(`symbols/${encodeURIComponent(q.symbol)}`, { method: "DELETE" }); state.x = null; state.runs = []; await loadSymbols(); render();
     }) }, "Delete")])) : h("div", { class: "empty" }, "No data yet. Import a file or load the sample data."));

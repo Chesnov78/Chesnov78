@@ -150,14 +150,15 @@ export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v =
   return wrap;
 }
 
-const RAMP = ["#cce3fd", "#b6d5f8", "#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", "#338ced", "#257de0", "#2370cd", "#1b64be", "#1757ac", "#0f4a96", "#0e3d7e"];
+// Low values sit close to the dark background, high ones stand out.
+const RAMP = ["#0e3d7e", "#0f4a96", "#1757ac", "#1b64be", "#2370cd", "#257de0", "#338ced", "#519ced", "#6aabf1", "#84b9f3", "#9dc8f7", "#b6d5f8", "#cce3fd"];
 export function heatmap(cols, rows, fmt) {
   const all = rows.flatMap(r => r.values).filter(v => v != null);
   const lo = Math.min(...all), hi = Math.max(...all);
   const cell = v => {
     if (v == null) return h("td", {}, "");
     const i = Math.round((v - lo) / (hi - lo || 1) * (RAMP.length - 1));
-    return h("td", { style: `background:${RAMP[i]};color:${i >= 7 ? "#fff" : "#0b0b0b"}` }, fmt(v));
+    return h("td", { style: `background:${RAMP[i]};color:${i <= 5 ? "#fff" : "#0b0b0b"}` }, fmt(v));
   };
   return h("div", { class: "scroll heat" }, h("table", {},
     h("thead", {}, h("tr", {}, h("th", { class: "left" }, "Expiry"), cols.map(c => h("th", { style: "text-align:center" }, c)))),

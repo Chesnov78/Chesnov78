@@ -37,7 +37,7 @@ export async function explorerTab(ctx) {
     field("Trade", select([["", "New trade"], ...trades.map(t => [t.id, `${t.name} · ${t.open_date} · ${t.status} · ${usd(t.pnl)}`])], x.trade ?? "", v => pick(v ? +v : null))),
     trade ? [h("button", { disabled: !trade.legs.length, onclick: () => { x.pending = []; add(trade.legs.map(l => ({ ...l, qty: -l.qty }))); } }, "Close all legs"),
       h("button", { onclick: act(async () => { if (confirm(`Undo the last change to “${trade.name}”, made on ${trade.last_date}?`)) { await api(`trades/${trade.id}/undo`, { method: "POST" }); await render(); } }) }, "Undo last change"),
-      h("button", { onclick: act(async () => { if (confirm(`Delete “${trade.name}” and its history?`)) { await api(`trades/${trade.id}`, { method: "DELETE" }); pick(null); } }) }, "Delete trade")]
+      h("button", { class: "danger", onclick: act(async () => { if (confirm(`Delete “${trade.name}” and its history?`)) { await api(`trades/${trade.id}`, { method: "DELETE" }); pick(null); } }) }, "Delete trade")]
     : [field("Start from", select(state.strategies.map(t => [t.id, t.name]), x.strategy, v => x.strategy = v)),
       field("Days to expiry", numberInput(x.dte, v => x.dte = v ?? 45, { min: 1 })),
       h("button", { onclick: act(async () => {
@@ -58,7 +58,7 @@ export async function explorerTab(ctx) {
     const id = `${type}|${first.expiry}|${k}`, a = held.get(id), b = wanted.get(id);
     return h("td", { class: "qty" }, a ? h("span", { class: `chip ${a > 0 ? "long" : "short"}`, title: "Open position" }, signed(a)) : "", b ? h("span", { class: "chip try", title: "Not executed yet" }, signed(b)) : "");
   };
-  const px = (r, side) => h("td", {}, r ? h("button", { class: "px", "aria-label": `${side > 0 ? "Buy" : "Sell"} ${strikeText(r.strike)} ${r.type === "C" ? "call" : "put"}`,
+  const px = (r, side) => h("td", {}, r ? h("button", { class: `px ${side > 0 ? "buy" : "sell"}`, "aria-label": `${side > 0 ? "Buy" : "Sell"} ${strikeText(r.strike)} ${r.type === "C" ? "call" : "put"}`,
     onclick: () => add([{ type: r.type, expiry: first.expiry, strike: r.strike, qty: side }]) }, num((side > 0 ? r.ask : r.bid) ?? r.mid)) : "");
   const td = t => h("td", {}, t);
   const chainBox = h("div", { class: "scroll chain" }, h("table", {},
@@ -68,12 +68,16 @@ export async function explorerTab(ctx) {
       return h("tr", { class: k === atm && "atm" }, pos("C", k), td(num(C?.delta)), td(pct(C?.iv)), px(C, -1), px(C, 1), h("td", { class: "k" }, strikeText(k)), px(P, -1), px(P, 1), td(pct(P?.iv)), td(num(P?.delta)), pos("P", k));
     }))));
   const keepScroll = x.scroll?.[0] === first.expiry ? x.scroll[1] : null;
-  requestAnimationFrame(() => requestAnimationFrame(() => {
-    const r = chainBox.querySelector(".atm"); chainBox.scrollTop = keepScroll ?? (r ? r.offsetTop - 260 : 0);
+  // The table can only be scrolled once it is on the page, which is when it first gets a size.
+  new ResizeObserver((_, seen) => {
+    if (!chainBox.clientHeight) return;
+    seen.disconnect();
+    const r = chainBox.querySelector(".atm");
+    chainBox.scrollTop = keepScroll ?? (r ? r.offsetTop - chainBox.clientHeight / 2 : 0);
     chainBox.addEventListener("scroll", () => x.scroll = [first.expiry, chainBox.scrollTop]);
-  }));
+  }).observe(chainBox);
   const dte = e => first.expiries.find(q => q.expiry === e)?.dte;
-  const chain = card("Option chain", "Click a bid to sell, an ask to buy.",
+  const chain = card("Option chain", "Click a red bid to sell, a green ask to buy.",
     h("div", { class: "row", style: "margin-bottom:8px" }, field("Expiry", select(first.expiries.map(e => [e.expiry, `${e.expiry} (${e.dte}d)`]), first.expiry, v => { x.expiry = v; render(); })),
       h("button", { onclick: () => add([{ type: "S", qty: 1 }]) }, "+100 shares"), h("button", { onclick: () => add([{ type: "S", qty: -1 }]) }, "−100 shares")),
     strikes.length ? chainBox : h("div", { class: "empty" }, "No unexpired options on this date."));
