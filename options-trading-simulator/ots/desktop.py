@@ -1,8 +1,11 @@
 """Run the simulator in its own window, and create a double-clickable macOS app for it."""
+import json
 import plistlib
-import shlex
+import shutil
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -36,18 +39,63 @@ def run():
     server.should_exit = True
 
 
+# macOS guards folders such as the Desktop and only asks the user about access for a compiled, signed app;
+# a shell script in its place is refused silently. The simulator runs as a child, so access is granted to the app.
+LAUNCHER = """
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+static pid_t child;
+static void stop(int s) { (void)s; if (child > 0) kill(child, SIGTERM); }
+int main(void) {
+    if (chdir(ROOT)) { perror("folder"); return 1; }
+    FILE *f = fopen("requirements.txt", "r");  /* reading a file is what makes macOS ask */
+    if (!f) { perror("access"); return 2; }
+    fclose(f);
+    if (!freopen("data/app.log", "a", stdout) || !freopen("data/app.log", "a", stderr)) return 3;
+    char *argv[] = {PYTHON, "-m", "ots", "app", NULL};
+    signal(SIGTERM, stop);
+    if (posix_spawn(&child, PYTHON, NULL, NULL, argv, environ)) return 4;
+    int status;
+    while (waitpid(child, &status, 0) < 0) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 5;
+}
+"""
+
+
+def launcher_source(root, python):
+    quote = lambda s: json.dumps(str(s), ensure_ascii=False)  # JSON escaping of quotes and backslashes suits C
+    return f"#define ROOT {quote(root)}\n#define PYTHON {quote(python)}\n{LAUNCHER}"
+
+
 def install(folder):
     """Create `Options Simulator.app` in `folder`. It runs this copy of the project."""
-    app = Path(folder).expanduser() / f"{NAME}.app"
-    run_file = app / "Contents" / "MacOS" / "run"
-    run_file.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "darwin":
+        raise SystemExit("install-app is for macOS. Use: python -m ots app")
+    if not shutil.which("clang"):
+        raise SystemExit("Apple's command line tools are needed. Run: xcode-select --install")
+    target = Path(folder).expanduser() / f"{NAME}.app"
     (ROOT / "data").mkdir(exist_ok=True)
-    with open(app / "Contents" / "Info.plist", "wb") as f:
-        plistlib.dump({"CFBundleName": NAME, "CFBundleDisplayName": NAME, "CFBundleExecutable": "run",
-                       "CFBundleIdentifier": "local.options-trading-simulator", "CFBundlePackageType": "APPL",
-                       "CFBundleShortVersionString": "1.0", "NSHighResolutionCapable": True,
-                       "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True}}, f)
-    root, python = shlex.quote(str(ROOT)), shlex.quote(sys.executable)
-    run_file.write_text(f"#!/bin/sh\ncd {root} || exit 1\nexec {python} -m ots app >> data/app.log 2>&1\n")
-    run_file.chmod(0o755)
-    return app
+    # Build elsewhere: folders synced to iCloud add attributes that make signing fail.
+    with tempfile.TemporaryDirectory() as tmp:
+        app = Path(tmp) / f"{NAME}.app"
+        (app / "Contents" / "MacOS").mkdir(parents=True)
+        with open(app / "Contents" / "Info.plist", "wb") as f:
+            why = "The simulator and its data are in this folder."
+            plistlib.dump({"CFBundleName": NAME, "CFBundleDisplayName": NAME, "CFBundleExecutable": "run",
+                           "CFBundleIdentifier": "local.options-trading-simulator", "CFBundlePackageType": "APPL",
+                           "CFBundleShortVersionString": "1.0", "LSUIElement": True,  # the window has its own Dock icon
+                           "NSDesktopFolderUsageDescription": why, "NSDocumentsFolderUsageDescription": why,
+                           "NSDownloadsFolderUsageDescription": why}, f)
+        source = Path(tmp) / "launcher.c"
+        source.write_text(launcher_source(ROOT, sys.executable), encoding="utf-8")
+        for cmd in (["clang", "-O", "-o", app / "Contents" / "MacOS" / "run", source],
+                    ["codesign", "--force", "--sign", "-", app]):
+            subprocess.run(cmd, check=True)
+        if target.exists():
+            shutil.rmtree(target)
+        subprocess.run(["ditto", app, target], check=True)
+    return target

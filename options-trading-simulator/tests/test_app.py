@@ -1,5 +1,8 @@
 import datetime as dt
 import io
+import shutil
+import subprocess
+import sys
 
 import numpy as np
 import pandas as pd
@@ -245,10 +248,24 @@ def test_first_version_positions_are_migrated(tmp_path):
     assert c.execute("SELECT COUNT(*) FROM positions_v1").fetchone()[0] == 3
 
 
-def test_mac_app_bundle(tmp_path):
+@pytest.mark.skipif(not shutil.which("cc"), reason="no C compiler")
+def test_launcher_runs_the_app_from_its_folder(tmp_path):
+    root = tmp_path / 'odd "name"'
+    (root / "data").mkdir(parents=True)
+    (root / "requirements.txt").touch()
+    fake = root / "python"
+    fake.write_text('#!/bin/sh\necho "$PWD|$*"\nexit 7\n')
+    fake.chmod(0o755)
+    (tmp_path / "l.c").write_text(desktop.launcher_source(root, fake))
+    subprocess.run(["cc", "-Wall", "-Werror", "-o", tmp_path / "run", tmp_path / "l.c"], check=True)
+    assert subprocess.run([tmp_path / "run"]).returncode == 7
+    assert (root / "data" / "app.log").read_text().strip() == f"{root.resolve()}|-m ots app"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
+def test_mac_app_is_signed(tmp_path):
     app = desktop.install(tmp_path)
-    run = app / "Contents" / "MacOS" / "run"
-    assert run.stat().st_mode & 0o111 and "-m ots app" in run.read_text()
+    subprocess.run(["codesign", "--verify", app], check=True)
 
 
 def test_window_server_starts(monkeypatch, dbfile):

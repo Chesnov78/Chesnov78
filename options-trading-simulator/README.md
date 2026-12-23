@@ -15,7 +15,8 @@ python3.12 -m venv .venv
 ```
 
 This opens the simulator in its own window. On a Mac, `.venv/bin/python -m ots install-app` puts a double-clickable
-**Options Simulator** on the Desktop. It runs this folder, so run the command again if you move the folder.
+**Options Simulator** on the Desktop. macOS asks once for access to the project's folder;
+allow it. The app runs this folder, so run the command again if you move it. Problems are logged in `data/app.log`.
 
 To use a browser instead, run `python -m ots` and open http://127.0.0.1:8000 (`python -m ots serve --port 8010` for
 another port). With no data yet, choose **Load sample data** on the Data tab to get a made-up symbol, DEMO.
