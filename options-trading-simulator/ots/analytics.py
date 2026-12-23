@@ -7,11 +7,18 @@ from . import pricing
 MULTIPLIER = 100
 
 
-def year_frac(date, expiry):
-    """Calendar-day year fraction between ISO dates (end-of-day snapshots)."""
-    days = (pd.to_datetime(expiry) - pd.to_datetime(date))
-    days = days.days if hasattr(days, "days") and np.isscalar(days.days) else days.dt.days
-    return days / 365.0
+def order(moment):
+    """Sort key for moments: a plain date is that day's 16:00 close."""
+    return moment if len(moment) > 10 else moment + " 16:00"
+
+
+def with_time(df, moment):
+    """Add t (years to 16:00 on the expiry date), dte (calendar days) and is_call."""
+    expiry = pd.to_datetime(df["expiry"])
+    df["t"] = (expiry + pd.Timedelta(hours=16) - pd.Timestamp(order(moment))) / pd.Timedelta(days=365)
+    df["dte"] = (expiry - pd.Timestamp(moment[:10])).dt.days.astype(int)
+    df["is_call"] = df["type"] == "C"
+    return df
 
 
 def load_day(con, symbol, date):
@@ -21,16 +28,14 @@ def load_day(con, symbol, date):
                "delta", "gamma", "theta", "vega"]
     df[numeric] = df[numeric].astype(float)
     if len(df):
-        df["t"] = year_frac(date, df["expiry"])
-        df["dte"] = (df["t"] * 365).round().astype(int)
-        df["is_call"] = df["type"] == "C"
+        df = with_time(df, date)
     return df
 
 
 def by_expiry(df):
     """Yield (expiry, {column: array}) for each unexpired expiry. Plain arrays: this runs for every day imported."""
     live = df[df["t"] > 0].sort_values(["expiry", "strike"], kind="stable")
-    cols = {c: live[c].to_numpy() for c in ("strike", "is_call", "bid", "mid", "t", "dte", "iv", "r", "q")}
+    cols = {c: live[c].to_numpy() for c in ("strike", "is_call", "bid", "mid", "t", "dte", "iv", "r", "q") if c in live}
     names, starts = np.unique(live["expiry"].to_numpy(dtype=str), return_index=True)
     for name, a, b in zip(names, starts, [*starts[1:], len(live)]):
         yield str(name), {c: v[a:b] for c, v in cols.items()}
@@ -58,20 +63,8 @@ def infer_spot(df, r):
     return None
 
 
-def compute_day(con, symbol, date, rate):
-    """Recompute analytics for one symbol/date. Returns None if there is no usable spot."""
-    df = load_day(con, symbol, date)
-    if df.empty:
-        return None
-    row = con.execute("SELECT spot FROM underlying WHERE symbol=? AND date=?", (symbol, date)).fetchone()
-    if row:
-        spot = row["spot"]
-    else:
-        spot = infer_spot(df, rate)
-        if spot is None:
-            return None
-        con.execute("INSERT INTO underlying VALUES (?,?,?,'parity')", (symbol, date, spot))
-
+def solve(df, spot, rate):
+    """Add r, q, IV and Greeks to a chain, solved from mid prices."""
     # Implied carry per expiry makes call and put IVs agree without a dividend forecast.
     carry = {}
     for expiry, g in by_expiry(df):
@@ -86,6 +79,24 @@ def compute_day(con, symbol, date, rate):
     for name, values in pricing.greeks(spot, df["strike"].to_numpy(), df["t"].to_numpy(), rate,
                                        df["q"].to_numpy(), df["iv"].to_numpy(), df["is_call"].to_numpy()).items():
         df[name] = values
+    return df
+
+
+def compute_day(con, symbol, date, rate):
+    """Recompute analytics for one symbol/date. Returns None if there is no usable spot."""
+    df = load_day(con, symbol, date)
+    if df.empty:
+        return None
+    row = con.execute("SELECT spot FROM underlying WHERE symbol=? AND date=?", (symbol, date)).fetchone()
+    if row:
+        spot = row["spot"]
+    else:
+        spot = infer_spot(df, rate)
+        if spot is None:
+            return None
+        con.execute("INSERT INTO underlying VALUES (?,?,?,'parity')", (symbol, date, spot))
+
+    df = solve(df, spot, rate)
     cols = ["iv", "iv_source", "r", "q", "delta", "gamma", "theta", "vega"]
     clean = df[cols + ["expiry", "strike", "type"]].astype(object).where(lambda d: d.notna(), None)
     con.executemany(
@@ -148,10 +159,20 @@ def skew25(df):
     return float(ivs[0] - ivs[1])
 
 
+def daily_until(con, symbol, end=None):
+    """Daily closes up to `end`. For an intraday moment: earlier closes, then the moment itself as the last row."""
+    fields = "spot, iv30, skew25, net_gex, flip, call_wall, put_wall"
+    sql, params = f"SELECT symbol, date, {fields} FROM daily WHERE symbol=? AND date<=?", [symbol, end or "9999"]
+    if end and len(end) > 10:
+        sql = (f"SELECT symbol, date, {fields} FROM daily WHERE symbol=? AND date<? UNION ALL "
+               f"SELECT symbol, moment, {fields} FROM intraday WHERE symbol=? AND moment=?")
+        params = [symbol, end[:10], symbol, end]
+    return pd.read_sql_query(sql + " ORDER BY date", con, params=params)
+
+
 def vol_history(con, symbol, end=None, window=252, min_obs=60):
     """Daily IV30 with realised vol, IV rank and IV percentile. Uses only trailing data."""
-    df = pd.read_sql_query("SELECT * FROM daily WHERE symbol=? AND date<=? ORDER BY date", con,
-                           params=(symbol, end or "9999"))
+    df = daily_until(con, symbol, end)
     num = [c for c in df.columns if c not in ("symbol", "date")]
     df[num] = df[num].astype(float)
     df["rv20"] = np.log(df["spot"]).diff().rolling(20).std() * np.sqrt(252)

@@ -22,6 +22,16 @@ CREATE TABLE IF NOT EXISTS daily (
   net_gex REAL, flip REAL, call_wall REAL, put_wall REAL,
   PRIMARY KEY (symbol, date)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS intraday (
+  symbol TEXT NOT NULL, moment TEXT NOT NULL, spot REAL NOT NULL, iv30 REAL, skew25 REAL,
+  net_gex REAL, flip REAL, call_wall REAL, put_wall REAL,
+  rate REAL NOT NULL, max_dte INTEGER NOT NULL, contracts INTEGER NOT NULL, data BLOB NOT NULL,
+  PRIMARY KEY (symbol, moment)
+);
+CREATE TABLE IF NOT EXISTS intraday_days (
+  symbol TEXT NOT NULL, date TEXT NOT NULL, interval TEXT NOT NULL, max_dte INTEGER NOT NULL,
+  PRIMARY KEY (symbol, date, interval)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS trades (id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS transactions (
   id INTEGER PRIMARY KEY, trade_id INTEGER NOT NULL, batch INTEGER NOT NULL, date TEXT NOT NULL,

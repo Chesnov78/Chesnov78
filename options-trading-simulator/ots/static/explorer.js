@@ -169,7 +169,7 @@ export async function explorerTab(ctx) {
           await add([{ ...l, qty: -l.qty }, { ...l, expiry: later.expiry, strike: ks.reduce((a, b) => Math.abs(b - l.strike) < Math.abs(a - l.strike) ? b : a) }]);
         }) }, "Roll"))])),
       estimated && h("p", { class: "sub" }, "* No quote on this date; estimated from the contract's last known IV."),
-      h("div", { style: "margin-top:14px" }, hist.length > 1 ? chart({ dates: true, zero: true, height: 200, yfmt: v => usd(v), series: [{ name: "P&L", color: "var(--s1)", points: hist }] }) : h("p", { class: "sub" }, "Step the date forward to see the P&L history."))));
+      h("div", { style: "margin-top:14px" }, hist.length > 1 ? chart({ dates: true, zero: true, height: 200, yfmt: v => usd(v), series: [{ name: "P&L", color: "var(--s1)", points: hist }] }) : h("p", { class: "sub" }, "Step the date or time forward to see the P&L history."))));
     extra.push(card("Transactions", null, table(["Date", "Leg", "Quantity", "Price", "Commission"], trade.transactions.map(t => [t.date, t.type === "S" ? "Shares ×100" : `${t.expiry} ${strikeText(t.strike)} ${t.type === "C" ? "call" : "put"}`, num(t.qty, 0), num(t.price), usd(t.fee, 2)]), 2)));
   }
   drawPending(null);

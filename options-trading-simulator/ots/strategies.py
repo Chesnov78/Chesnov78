@@ -48,7 +48,7 @@ def resolve(market, date, specs, dte, contracts=1):
     """Turn leg specs into concrete legs quoted on `date`."""
     market.require_date(date)
     chain = market.chain(date)
-    chain = chain[(chain["dte"] > 0) & chain["mid"].notna()]
+    chain = chain[(chain["t"] > 0) & chain["mid"].notna()]
     if chain.empty:
         raise MarketError("No unexpired options")
     spot, legs = market.spots[date], []

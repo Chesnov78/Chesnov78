@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from dotenv import load_dotenv
 
+from . import intraday
 from .importer import import_file
 
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
@@ -22,6 +23,10 @@ NEW_YORK = ZoneInfo("America/New_York")
 # Option roots whose underlying is an index, and that index's symbol.
 INDEX = {"SPX": "SPX", "SPXW": "SPX", "XSP": "XSP", "NDX": "NDX", "NDXP": "NDX", "RUT": "RUT", "RUTW": "RUT",
          "VIX": "VIX", "VIXW": "VIX", "DJX": "DJX"}
+
+
+MOMENT = "%Y-%m-%d %H:%M"
+INTERVALS = {"5m": 5, "15m": 15, "30m": 30, "1h": 60}
 
 
 class ProviderError(ValueError):
@@ -65,6 +70,18 @@ def massive_closes(symbol, start, end):
     # and for midnight New York too; converting to New York time would give the day before.
     return {dt.datetime.fromtimestamp(r["t"] / 1000, dt.timezone.utc).date().isoformat(): r["c"]
             for r in data.get("results") or []}
+
+
+def massive_intraday(symbol, start, end, minutes):
+    """Prices at the start of each bar, not split-adjusted, as {moment: price}, requested a month at a time."""
+    ticker, out, a = urllib.parse.quote("I:" + INDEX[symbol] if symbol in INDEX else symbol), {}, start
+    while a <= end:
+        b = min(a + dt.timedelta(days=27), end)
+        data = massive_get(f"{MASSIVE}/v2/aggs/ticker/{ticker}/range/{minutes}/minute/{a}/{b}?adjusted=false&limit=50000")
+        out.update((dt.datetime.fromtimestamp(r["t"] / 1000, NEW_YORK).strftime(MOMENT), r["o"])
+                   for r in data.get("results") or [])
+        a = b + dt.timedelta(days=1)
+    return out
 
 
 def massive_chain(symbol):
@@ -159,6 +176,58 @@ def theta_day(client, symbol, day, max_dte=None):
     return eod.assign(symbol=symbol, date=day.isoformat())
 
 
+def market_close(client, day):
+    """Closing time as HH:MM; earlier than 16:00 on short days."""
+    df = _theta(client.calendar_on_date, date=day)
+    if df is None or "close" not in df or not len(df) or pd.isna(df["close"].iloc[0]):
+        return "16:00"
+    return str(df["close"].iloc[0])[-8:][:5]
+
+
+def _moments(series):
+    """Theta's timestamps as New York moments."""
+    stamps = pd.to_datetime(series)
+    return (stamps.dt.tz_convert(NEW_YORK) if stamps.dt.tz is not None else stamps).dt.strftime(MOMENT)
+
+
+def snapshot_times(interval, close="16:00"):
+    """Times to fetch: after the open, when quotes have settled, and before the close, which is stored already."""
+    step = INTERVALS[interval]
+    first, last = 9 * 60 + 30 + min(step, 30), int(close[:2]) * 60 + int(close[3:])
+    return [f"{m // 60:02d}:{m % 60:02d}" for m in range(first, last, step)]
+
+
+def theta_intraday(client, symbol, day, interval, max_dte, times, cancelled=lambda: False):
+    """Quotes of the whole chain at each of `times`, or None if there are none or the download was stopped."""
+    frames, size = [], 14
+    for i in range(0, len(times), size):  # long responses are split so that they do not time out
+        if cancelled():
+            return None
+        part = times[i:i + size]
+        df = _theta(client.option_history_quote, symbol=symbol, expiration="*", interval=interval, date=day,
+                    max_dte=max_dte, start_time=part[0] + ":00", end_time=part[-1] + ":00")
+        if df is not None and len(df):
+            missing = {"expiration", "strike", "right", "timestamp", "bid", "ask"} - set(df)
+            if missing:
+                raise ProviderError(f"Theta Data response lacks {', '.join(sorted(missing))}. Received: {', '.join(df)}")
+            frames.append(pd.DataFrame({
+                "moment": _moments(df["timestamp"]), "expiry": df["expiration"].astype(str).str[:10],
+                "strike": df["strike"].astype(float), "type": df["right"].astype(str).str.upper().str[:1],
+                "bid": df["bid"].astype(float), "ask": df["ask"].astype(float)}))
+    if not frames:
+        return None
+    df = pd.concat(frames, ignore_index=True)
+    return df[df["moment"].isin([f"{day} {t}" for t in times])]
+
+
+def theta_index_intraday(client, symbol, day, interval, times):
+    df = _theta(client.index_history_price, symbol=INDEX[symbol], interval=interval, date=day,
+                start_time=times[0] + ":00", end_time=times[-1] + ":00")
+    if df is None:
+        return {}
+    return {m: float(p) for m, p in zip(_moments(df["timestamp"]), df["price"]) if p > 0}
+
+
 def last_complete_day(now=None):
     """Theta's end-of-day report is generated at 17:15 ET; allow some margin."""
     now = now or dt.datetime.now(NEW_YORK)
@@ -206,6 +275,65 @@ def download_theta(con, symbol, start, end, max_dte=90, rate=0.04, progress=lamb
         for w in r["warnings"]:
             if "open interest" in w and w not in result["warnings"]:
                 result["warnings"].append(w)
+    return result
+
+
+def download_intraday(con, symbol, start, end, interval="30m", max_dte=30, rate=0.04, progress=lambda *_: None,
+                      cancelled=lambda: False, client=None):
+    """Import intraday chains for each trading day, after filling in any missing daily closes."""
+    symbol = symbol.strip().upper().lstrip("^$")
+    client = client or theta_client()
+    result = download_theta(con, symbol, start, end, max_dte, rate, progress, cancelled, client)
+    result.update(snapshots=0, intraday_days=0, intraday_already=0)
+    stored = {r["date"] for r in con.execute(
+        "SELECT date FROM intraday_days WHERE symbol=? AND interval=? AND max_dte>=?", (symbol, interval, max_dte))}
+    trading = [r["date"] for r in con.execute(
+        "SELECT date FROM daily WHERE symbol=? AND date BETWEEN ? AND ? ORDER BY date",
+        (symbol, start.isoformat(), end.isoformat()))]
+    days = [dt.date.fromisoformat(d) for d in trading if d not in stored]
+    result["intraday_already"] = len(trading) - len(days)
+    if not days or cancelled():
+        return result
+    spots, inferred, empty = {}, 0, []
+    if symbol not in INDEX:  # Theta sells stock prices separately, so these come from Massive
+        try:
+            spots = massive_intraday(symbol, days[0], days[-1], min(INTERVALS[interval], 30))
+        except ProviderError as e:
+            result["warnings"].append(str(e))
+    for i, day in enumerate(days):
+        progress(i, len(days), f"{day} intraday")
+        times = snapshot_times(interval, market_close(client, day))
+        df = None if cancelled() else theta_intraday(client, symbol, day, interval, max_dte, times, cancelled)
+        if cancelled():
+            result["warnings"].append("Stopped. Start again to continue from here.")
+            break
+        if df is None or df.empty:
+            empty.append(day.isoformat())
+            continue
+        if symbol in INDEX:
+            try:
+                spots = theta_index_intraday(client, symbol, day, interval, times)
+            except ProviderError as e:
+                spots = {}
+                if str(e) not in result["warnings"]:
+                    result["warnings"].append(str(e))
+        try:
+            for moment, chain in df.groupby("moment"):
+                saved = intraday.save(con, symbol, moment, chain, spots.get(moment), rate, max_dte)
+                if saved:
+                    result["snapshots"] += 1
+                    result["quotes"] += saved[0]
+                    inferred += saved[1]
+            con.execute("INSERT OR REPLACE INTO intraday_days VALUES (?,?,?,?)", (symbol, day.isoformat(), interval, max_dte))
+            con.commit()
+        except BaseException:
+            con.rollback()
+            raise
+        result["intraday_days"] += 1
+    if inferred:
+        result["warnings"].append(f"The underlying price was estimated from put-call parity in {inferred} snapshot(s).")
+    if empty:
+        result["warnings"].append(f"Theta Data has no intraday quotes for {len(empty)} day(s), from {empty[0]}.")
     return result
 
 

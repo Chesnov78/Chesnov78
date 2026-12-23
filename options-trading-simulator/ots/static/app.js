@@ -25,7 +25,12 @@ const act = fn => async e => {
   const b = e?.currentTarget; if (b) b.disabled = true;
   try { await fn(e); } catch (err) { toast(err.message); } finally { if (b) b.disabled = false; }
 };
-const dates = () => state.symbols.find(q => q.symbol === state.symbol)?.dates ?? [];
+// state.date is a moment: "YYYY-MM-DD" for the close, or "YYYY-MM-DD HH:MM" for an intraday snapshot.
+const current = () => state.symbols.find(q => q.symbol === state.symbol);
+const dates = () => current()?.dates ?? [];
+const times = day => current()?.times[day] ?? [];
+const day = () => state.date?.slice(0, 10);
+const exists = m => m != null && dates().includes(m.slice(0, 10)) && (m.length === 10 || times(m.slice(0, 10)).includes(m.slice(11)));
 const here = () => ({ symbol: state.symbol, date: state.date });
 const legText = l => l.type === "S" ? `${l.qty > 0 ? "+" : ""}${l.qty * 100} shares`
   : `${l.qty > 0 ? "+" : ""}${l.qty} ${l.expiry} ${num(l.strike, l.strike % 1 ? 2 : 0)} ${l.type === "C" ? "call" : "put"}`;
@@ -50,23 +55,33 @@ async function loadSymbols(prefer) {
   $("symbol").replaceChildren(...names.map(n => h("option", { value: n }, n)));
   $("symbol").value = state.symbol ?? "";
   $("clock").hidden = !state.symbol;
-  if (!dates().includes(state.date)) state.date = dates().at(-1) ?? null;
+  if (!exists(state.date)) state.date = dates().at(-1) ?? null;
 }
 function setDate(d) {
   const all = dates();
-  state.date = all.findLast(x => x <= d) ?? all[0];
+  const to = all.findLast(x => x <= d) ?? all[0], same = to + state.date.slice(10);
+  state.date = exists(same) ? same : to;  // keep the time of day if that day has it
   render();
 }
 document.addEventListener("keydown", e => {
-  const n = { "[": -1, "]": 1 }[e.key];
-  if (n && state.symbol && !e.target.closest("input, select, textarea")) step(n);
+  if (!state.symbol || e.target.closest("input, select, textarea")) return;
+  const n = { "[": -1, "]": 1 }[e.key], t = { ",": -1, ".": 1 }[e.key];
+  if (n) step(n); else if (t) stepTime(t);
 });
-const step = n => { const all = dates(); setDate(all[Math.max(0, Math.min(all.length - 1, all.indexOf(state.date) + n))]); };
+const step = n => { const all = dates(); setDate(all[Math.max(0, Math.min(all.length - 1, all.indexOf(day()) + n))]); };
+/** Move one snapshot, running on into the next or previous day. */
+const stepTime = n => {
+  const all = dates().flatMap(d => [...times(d).map(t => `${d} ${t}`), d]);
+  const to = all[all.indexOf(state.date) + n];
+  if (to) { state.date = to; render(); }
+};
+$("time").addEventListener("change", e => { state.date = day() + (e.target.value ? " " + e.target.value : ""); render(); });
+$("timesteps").append(...[[-1, "◂", "Previous snapshot"], [1, "▸", "Next snapshot"]].map(([n, t, label]) => h("button", { onclick: () => stepTime(n), "aria-label": label, title: label }, t)));
 $("date").addEventListener("change", e => e.target.value && setDate(e.target.value));
 $("symbol").addEventListener("change", e => {
   state.symbol = e.target.value; state.x = null; state.runs = []; state.smiles = [];
   if (state.bt) state.bt.start = state.bt.end = null;
-  if (!dates().includes(state.date)) state.date = dates().at(-1);
+  if (!exists(state.date)) state.date = dates().includes(day()) ? day() : dates().at(-1);
   render();
 });
 document.querySelector(".steps").append(...[[-5, "−5"], [-1, "−1"], [1, "+1"], [5, "+5"]].map(([n, t]) =>
@@ -99,8 +114,8 @@ async function dataTab() {
     await loadSymbols("DEMO"); renderList(); syncClock();
   });
   const list = h("div", {});
-  const renderList = () => list.replaceChildren(state.symbols.length ? table(["Symbol", "From", "To", "Days", "Quotes", ""], state.symbols.map(q =>
-    [q.symbol, q.dates[0], q.dates.at(-1), num(q.dates.length, 0), num(q.quotes, 0), h("button", { onclick: act(async () => {
+  const renderList = () => list.replaceChildren(state.symbols.length ? table(["Symbol", "From", "To", "Days", "Quotes", "Intraday days", ""], state.symbols.map(q =>
+    [q.symbol, q.dates[0], q.dates.at(-1), num(q.dates.length, 0), num(q.quotes, 0), num(Object.keys(q.times).length, 0), h("button", { onclick: act(async () => {
       if (!confirm(`Delete all ${q.symbol} data and its trades?`)) return;
       await api(`symbols/${encodeURIComponent(q.symbol)}`, { method: "DELETE" }); state.x = null; state.runs = []; await loadSymbols(); render();
     }) }, "Delete")])) : h("div", { class: "empty" }, "No data yet. Import a file or load the sample data."));
@@ -110,12 +125,16 @@ async function dataTab() {
   const job = await api("download");
   const past = new Date(); past.setMonth(past.getMonth() - 3);
   const dl = { symbol: h("input", { placeholder: "e.g. SPY", size: 8 }), start: h("input", { type: "date", value: past.toISOString().slice(0, 10) }),
-    end: h("input", { type: "date", value: new Date().toISOString().slice(0, 10) }), dte: h("input", { type: "number", value: 90, min: 1 }) };
+    end: h("input", { type: "date", value: new Date().toISOString().slice(0, 10) }), dte: h("input", { type: "number", value: 90, min: 1 }),
+    interval: select([["day", "Daily closes only"], ["1h", "Every hour"], ["30m", "Every 30 minutes"], ["15m", "Every 15 minutes"], ["5m", "Every 5 minutes"]], "day", v => {
+      const ago = new Date(); if (v === "day") ago.setMonth(ago.getMonth() - 3); else ago.setDate(ago.getDate() - 7);
+      dl.start.value = ago.toISOString().slice(0, 10); dl.dte.value = v === "day" ? 90 : 30;  // intraday is far slower to download
+    }) };
   const status = h("div", { role: "status" });
   const showJob = j => status.replaceChildren(...(j.running
     ? [h("p", {}, j.total ? `Downloading ${j.date}: day ${j.done + 1} of ${j.total}. ` : "Connecting… ", h("button", { onclick: act(() => api("download/stop", { method: "POST" })) }, "Stop"))]
     : j.error ? [h("p", { class: "note" }, j.error)]
-    : j.result ? [h("p", {}, `${j.result.symbol}: ${num(j.result.days, 0)} days and ${num(j.result.quotes, 0)} quotes saved.${j.result.already ? ` ${num(j.result.already, 0)} days were already here.` : ""}`), ...j.result.warnings.map(w => h("p", { class: "note" }, w))] : []));
+    : j.result ? [h("p", {}, `${j.result.symbol}: ${num(j.result.days, 0)} days and ${num(j.result.quotes, 0)} quotes saved${j.result.snapshots != null ? `, including ${num(j.result.snapshots, 0)} intraday snapshots on ${num(j.result.intraday_days, 0)} days` : ""}.${j.result.already ? ` ${num(j.result.already, 0)} daily closes were already here.` : ""}${j.result.intraday_already ? ` ${num(j.result.intraday_already, 0)} intraday days were already here.` : ""}`), ...j.result.warnings.map(w => h("p", { class: "note" }, w))] : []));
   const watch = async () => {
     for (;;) {
       const j = await api("download"); showJob(j);
@@ -126,16 +145,16 @@ async function dataTab() {
   };
   const start = provider => act(async () => {
     if (!dl.symbol.value.trim()) throw new Error("Enter a symbol.");
-    await api("download", { method: "POST", body: { provider, symbol: dl.symbol.value.trim(), start: dl.start.value || null, end: dl.end.value || null, max_dte: +dl.dte.value || 90, rate: rate.value / 100 } });
+    await api("download", { method: "POST", body: { provider, interval: dl.interval.value, symbol: dl.symbol.value.trim(), start: dl.start.value || null, end: dl.end.value || null, max_dte: +dl.dte.value || 90, rate: rate.value / 100 } });
     await watch();
   });
   showJob(job);
   if (job.running) setTimeout(() => watch().catch(e => toast(e.message)), 500);
   const missing = [["theta", "THETADATA_API_KEY"], ["massive", "MASSIVE_API_KEY"]].filter(([k]) => !job.configured[k]).map(([, v]) => v);
   return [
-    card("Download from your provider", "Theta Data fills in daily history with open interest. Massive saves the current chain only.",
+    card("Download from your provider", "Theta Data fills in history with open interest, daily or intraday. Intraday takes roughly 10 to 60 seconds per day and can be stopped and resumed. Massive saves the current chain only.",
       missing.length > 0 && h("p", { class: "note" }, `To connect, add ${missing.join(" and ")} to the .env file in the project folder.`),
-      h("div", { class: "row" }, field("Symbol", dl.symbol), field("From", dl.start), field("To", dl.end), field("Longest expiry (days)", dl.dte),
+      h("div", { class: "row" }, field("Symbol", dl.symbol), field("Detail", dl.interval), field("From", dl.start), field("To", dl.end), field("Longest expiry (days)", dl.dte),
         h("button", { class: "primary", disabled: !job.configured.theta, onclick: start("theta") }, "Download from Theta Data"),
         h("button", { disabled: !job.configured.massive, onclick: start("massive") }, "Save today's chain from Massive")), status),
     card("Import option data", "CSV files from your provider (.csv, .txt, .gz or .zip). Columns are detected automatically: one row per contract, one row per strike with calls and puts side by side, or OCC contract symbols.",
@@ -190,8 +209,9 @@ async function gammaTab() {
     h("div", { class: "two" },
       card("Net GEX by strike", null, chart({ bars: true, xname: "Strike", yfmt: compact, refs, series: [{ name: "Net GEX", color: COLORS[0], points: g.strikes.map(q => [q.strike, q.net]) }] })),
       card("GEX profile", "Total exposure if spot moved to each price, holding IV fixed.", chart({ xname: "Spot", yfmt: compact, zero: true, refs, series: [{ name: "Net GEX", color: COLORS[0], points: g.profile }] }))),
+    g.today.length > 1 && card(`Net GEX through ${day()}`, "All expiries, with that morning's open interest.", chart({ dates: true, zero: true, yfmt: compact, height: 200, series: [{ name: "Net GEX", color: COLORS[0], points: g.today }] })),
     card("Net GEX over time", "All expiries.", chart({ dates: true, zero: true, yfmt: compact, series: [{ name: "Net GEX", color: COLORS[0], points: g.history }] })),
-  ];
+  ].filter(Boolean);
 }
 
 // ---- backtest
@@ -250,7 +270,11 @@ const ctx = { state, api, act, render, card, field, numberInput, select, toast, 
 const TABS = { explore: ["Explorer", () => explorerTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
 function go(tab) { state.tab = tab; render(); }
 function syncClock() {
-  $("date").value = state.date ?? ""; $("date").min = dates()[0] ?? ""; $("date").max = dates().at(-1) ?? "";
+  const now = times(day());
+  $("time").replaceChildren(...now.map(t => h("option", { value: t }, t)), h("option", { value: "" }, "Close"));
+  $("time").value = state.date?.slice(11) ?? "";
+  $("timebox").hidden = !now.length; $("timesteps").hidden = !dates().some(d => times(d).length);
+  $("date").value = day() ?? ""; $("date").min = dates()[0] ?? ""; $("date").max = dates().at(-1) ?? "";
   $("tabs").replaceChildren(...Object.entries(TABS).map(([id, [name]]) => h("button", { "aria-current": id === state.tab && "page", disabled: id !== "data" && !state.symbol, onclick: () => go(id) }, name)));
 }
 let turn = 0;

@@ -57,10 +57,11 @@ function ticks(lo, hi, n) {
 }
 
 /** Line or signed-bar chart with crosshair, keyboard support and a table view.
- * series: [{name, color, points: [[x, y]]}]; dates: true when x is an ISO date.
+ * series: [{name, color, points: [[x, y]]}]; dates: true when x is an ISO date, with or without a time.
  * bars: draw the first series as columns, coloured by sign. refs: [{x|y, label}]. */
 export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v => num(v), xname = "Date", refs = [], zero = false, bars = false, height = 270, label = "" }) {
-  const xs = [...new Set(series.flatMap(q => q.points.filter(p => p[1] != null).map(p => p[0])))].sort((a, b) => a < b ? -1 : 1);
+  const key = x => dates && x.length === 10 ? x + " 16:00" : x;  // a plain date is that day's close
+  const xs = [...new Set(series.flatMap(q => q.points.filter(p => p[1] != null).map(p => p[0])))].sort((a, b) => key(a) < key(b) ? -1 : 1);
   if (xs.length < 2) return h("div", { class: "empty" }, "Not enough data to draw this chart.");
   const pos = dates ? new Map(xs.map((x, i) => [x, i])) : null;
   const X = x => dates ? pos.get(x) : x;
@@ -95,7 +96,7 @@ export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v =
     const nx = Math.max(2, Math.floor((W - L) / 110));
     const xt = dates ? Array.from({ length: Math.min(nx, xs.length) }, (_, i, a) => xs[Math.round(i * (xs.length - 1) / (Math.min(nx, xs.length) - 1))]) : ticks(x0, x1, Math.max(3, nx));
     if (dates && xt.length > 2 && px(xt.at(-1)) - px(xt.at(-2)) < 105) xt.splice(-2, 1);
-    xt.forEach((t, i) => svg.append(s("text", { x: px(t), y: H - 7, "text-anchor": dates && i === xt.length - 1 ? "end" : "middle" }, dates ? t : xfmt(t))));
+    xt.forEach((t, i) => svg.append(s("text", { x: px(t), y: H - 7, "text-anchor": dates && i === xt.length - 1 ? "end" : "middle" }, !dates ? xfmt(t) : t.length > 10 ? t.slice(5) : t)));
     if (bars) {
       const gap = Math.min(...xs.slice(1).map((x, i) => px(x) - px(xs[i])));
       const w = Math.max(1, Math.min(24, gap - 2));

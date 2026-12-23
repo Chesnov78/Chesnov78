@@ -1,6 +1,8 @@
 """Paper trades as a log of transactions, so they can be adjusted, rolled and replayed on any date."""
-from .analytics import MULTIPLIER
-from .market import GREEKS, Market, MarketError, fill_price
+from .analytics import MULTIPLIER, order
+from .market import GREEKS, Market, MarketError, expired, fill_price
+
+MAX_POINTS = 150
 
 
 def option_contracts(legs):
@@ -21,7 +23,7 @@ def fill_legs(market, date, legs, slippage, held=()):
     for leg in legs:
         if not leg["qty"]:
             raise MarketError("Quantity cannot be zero.")
-        if leg["type"] != "S" and leg["expiry"] <= date:
+        if expired(leg, date):
             raise MarketError("That option has already expired.")
         m = market.mark(leg, date)
         if m["source"] not in ("quote", "spot") and key(leg) not in held:
@@ -45,9 +47,9 @@ def _trade(con, tid):
     return row
 
 
-def transactions(con, tid, date="9999"):
-    return [dict(r) for r in con.execute(
-        "SELECT * FROM transactions WHERE trade_id=? AND date<=? ORDER BY id", (tid, date))]
+def transactions(con, tid, date=None):
+    rows = con.execute("SELECT * FROM transactions WHERE trade_id=? ORDER BY id", (tid,))
+    return [dict(r) for r in rows if date is None or order(r["date"]) <= order(date)]
 
 
 def holdings(txs):
@@ -108,8 +110,8 @@ def execute(con, symbol, date, legs, trade_id=None, name="Custom", slippage=0.5,
     if trade_id is not None:
         symbol = _trade(con, trade_id)["symbol"]
         txs = transactions(con, trade_id)
-        if date < txs[-1]["date"]:
-            raise MarketError(f"This trade was already changed on {txs[-1]['date']}. Move to that date or later, "
+        if order(date) < order(txs[-1]["date"]):
+            raise MarketError(f"This trade was already changed on {txs[-1]['date']}. Move to that time or later, "
                               "or undo the later change first.")
         held = {k for k, h in holdings(txs).items() if h["qty"]}
         batch = txs[-1]["batch"] + 1
@@ -146,15 +148,21 @@ def delete(con, tid):
 
 
 def history(con, tid, date):
-    """Daily P&L from the first transaction to `date`, or to the day the trade was finished."""
+    """P&L from the first transaction to `date`, or until the trade was finished.
+
+    Uses every snapshot of a short trade. A long one gets daily closes, so that points stay evenly spaced.
+    """
     trade = _trade(con, tid)
     market, txs, out = Market(con, trade["symbol"]), transactions(con, tid, date), []
     if not txs:
         return out
-    for d in market.dates:
-        if txs[0]["date"] <= d <= date:
-            v = value(market, trade, [t for t in txs if t["date"] <= d], d)
-            out.append([d, v["pnl"]])
-            if v["status"] == "closed" and d >= txs[-1]["date"]:
-                break
+    first, last = order(txs[0]["date"]), order(date)
+    points = [m for m in market.moments if first <= order(m) <= last]
+    if len(points) > MAX_POINTS:
+        points = [m for m in points if len(m) == 10 or m == date]
+    for d in points:
+        v = value(market, trade, [t for t in txs if order(t["date"]) <= order(d)], d)
+        out.append([d, v["pnl"]])
+        if v["status"] == "closed" and order(d) >= order(txs[-1]["date"]):
+            break
     return out

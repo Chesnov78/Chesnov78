@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from ots import analytics, backtest, demo, desktop, portfolio, pricing, providers, risk
+from ots import analytics, backtest, demo, desktop, intraday, portfolio, pricing, providers, risk
 from ots.db import connect
 from ots.importer import ImportError_, import_file, normalize
 from ots.market import Market, MarketError
@@ -353,6 +353,131 @@ def test_theta_download_matches_file_import_and_resumes(tmp_path, raw, con):
     assert fake.calls.count(dt.date.fromisoformat(days[0])) == 1
     q = "SELECT * FROM daily WHERE date=?"
     assert tuple(c.execute(q, (days[5],)).fetchone()) == pytest.approx(tuple(con.execute(q, (days[5],)).fetchone()))
+
+
+class FakeIntraday(FakeTheta):
+    """Adds half-hourly quotes: the day's chain, dearer by a cent at each step."""
+    closes = {}
+
+    def calendar_on_date(self, date):
+        return pd.DataFrame({"type": ["open"], "close": [self.closes.get(date.isoformat(), "16:00:00")]})
+
+    def option_history_quote(self, symbol, expiration, interval, date, max_dte, start_time, end_time):
+        self.calls.append((interval, date))
+        d = self._day(symbol, date, date, expiration, max_dte)
+        stamps = pd.date_range(f"{date} {start_time}", f"{date} {end_time}", freq=interval.replace("m", "min"),
+                               tz="America/New_York")
+        return pd.concat([d.assign(timestamp=s, bid=d["bid"] + .01 * i, ask=d["ask"] + .01 * i)
+                          for i, s in enumerate(stamps)])[["expiration", "strike", "right", "timestamp", "bid", "ask"]]
+
+
+@pytest.fixture()
+def day_trading(tmp_path, raw, monkeypatch):
+    days = sorted(raw["quote_date"].unique())[:3]
+    fake = FakeIntraday(raw[raw["quote_date"].isin(days)])
+    fake.closes = {days[1]: "13:00:00"}
+    spot = raw.drop_duplicates("quote_date").set_index("quote_date")["underlying_price"]
+    monkeypatch.setattr(providers, "massive_intraday", lambda s, a, b, m: {f"{d} 10:00": spot[d] for d in days})
+    c = connect(tmp_path / "i.db")
+    get = lambda **kw: providers.download_intraday(c, "demo", dt.date.fromisoformat(days[0]),
+                                                   dt.date.fromisoformat(days[-1]), client=fake, **kw)
+    return c, days, fake, get, tmp_path / "i.db"
+
+
+def test_intraday_download_short_days_and_resume(day_trading):
+    c, days, fake, get, _ = day_trading
+    r = get(max_dte=30)
+    assert (r["days"], r["intraday_days"], r["snapshots"]) == (3, 3, 12 + 6 + 12)
+    assert any("parity in 27 snapshot" in w for w in r["warnings"])  # only 10:00 had a price
+    asked = len(fake.calls)
+    assert get(max_dte=30)["intraday_already"] == 3 and len(fake.calls) == asked
+    assert get(max_dte=60)["intraday_days"] == 3  # longer expiries are fetched again
+    assert get(max_dte=30, interval="5m")["intraday_days"] == 3
+    assert c.execute("SELECT max_dte FROM intraday WHERE moment=?", (days[0] + " 10:00",)).fetchone()[0] == 60
+    m = Market(c, "DEMO")
+    assert m.moments[:2] == [days[0] + " 09:35", days[0] + " 09:40"]
+    assert m.moments.index(days[0]) == m.moments.index(days[1] + " 09:35") - 1  # the close ends the day
+
+
+def test_intraday_chain_agrees_with_the_close(day_trading):
+    c, days, _, get, _ = day_trading
+    get()
+    m = Market(c, "DEMO")
+    a, b = m.chain(days[0] + " 10:00"), Market(c, "DEMO").chain(days[0])
+    both = a.merge(b, on=["expiry", "strike", "type"])
+    assert len(both) == len(a) > 100
+    assert both["bid_x"].to_numpy() == pytest.approx(both["bid_y"].to_numpy())
+    assert both["oi_x"].to_numpy() == pytest.approx(both["oi_y"].to_numpy())
+    assert (both["t_x"] - both["t_y"]).to_numpy() == pytest.approx(0.25 / 365)  # six hours longer to run
+    near = both[both["delta_y"].abs().between(.2, .8) & (both["dte_x"] > 20)]
+    assert near["iv_x"].to_numpy() == pytest.approx(near["iv_y"].to_numpy(), abs=.004)
+    stored = c.execute("SELECT * FROM intraday WHERE moment=?", (days[0] + " 10:00",)).fetchone()
+    assert stored["net_gex"] == pytest.approx(analytics.gamma_exposure(a, stored["spot"])["net_gex"], rel=1e-4)
+
+
+def test_trading_within_a_day(day_trading):
+    c, days, _, get, path = day_trading
+    get()
+    at = lambda t, d=0: f"{days[d]} {t}"
+    m = Market(c, "DEMO")
+    legs = resolve(m, at("10:00"), TEMPLATES["bull_put_spread"][1], 20)
+    cost = {"slippage": 0, "commission": 0}
+    tid = portfolio.execute(c, "DEMO", at("11:00"), legs, **cost)
+    assert not portfolio.list_trades(c, "DEMO", at("10:30"))
+    for wrong in (at("10:30"), days[0][:8] + "01"):
+        with pytest.raises(MarketError):
+            portfolio.execute(c, "DEMO", wrong, legs, tid)
+    long = portfolio.execute(c, "DEMO", at("10:00"), [{**legs[0], "qty": 1}], **cost)
+    pnl = {t["id"]: t["pnl"] for t in portfolio.list_trades(c, "DEMO", at("12:00"))}
+    assert pnl[tid] == pytest.approx(0, abs=1e-6) and pnl[long] == pytest.approx(4)  # a cent per half hour
+    portfolio.execute(c, "DEMO", at("13:00"), [{**legs[0], "qty": -1}], long, **cost)
+    assert [t["status"] for t in portfolio.list_trades(c, "DEMO", days[0]) if t["id"] == long] == ["closed"]
+    h = portfolio.history(c, long, days[1])
+    assert [d for d, _ in h][::6] == [at("10:00"), at("13:00")] and h[-1][1] == pytest.approx(6)
+    assert [d for d, _ in portfolio.history(c, tid, days[0])][-2:] == [at("15:30"), days[0]]
+
+
+def test_same_day_expiry_is_live_until_the_close(tmp_path):
+    c, day, spot = connect(tmp_path / "z.db"), "2026-03-06", 100.0
+    k, call = (a.ravel() for a in np.meshgrid(np.arange(95.0, 106), [True, False], indexing="ij"))
+    for moment, hours in ((day + " 10:00", 6), (day + " 15:30", .5)):
+        px = pricing.price(spot, k, hours / 24 / 365, .04, 0, .25, call)
+        assert intraday.save(c, "Z", moment, pd.DataFrame({"expiry": day, "strike": k, "type": np.where(call, "C", "P"),
+                                                          "bid": px, "ask": px + 1e-9}), spot)
+    c.execute("INSERT INTO daily (symbol,date,spot) VALUES ('Z',?,101.5)", (day,))
+    m, leg = Market(c, "Z"), {"type": "C", "expiry": day, "strike": 100.0, "qty": 1}
+    early, late, end = (m.mark(leg, d) for d in (day + " 10:00", day + " 15:30", day))
+    assert early["iv"] == pytest.approx(.25, abs=.005) and early["price"] > late["price"] > 0
+    assert (end["source"], end["price"]) == ("settled", 1.5)
+    r = risk.analyze(m, day + " 10:00", [], portfolio.fill_legs(m, day + " 10:00", [leg], 0))
+    assert (r["span"], r["front"], r["when"]) == (0, day, day + " 10:00")
+    assert r["max_loss"] == pytest.approx(-100 * early["price"], rel=.01) and r["move"] > 0
+    assert max(np.array(r["today"]) - np.array(r["expiry"])) > 10  # time value is left at 10:00
+
+
+def test_intraday_api_and_no_lookahead(day_trading, monkeypatch):
+    c, days, _, get, path = day_trading
+    get()
+    monkeypatch.setenv("OTS_DB", str(path))
+    api = TestClient(__import__("ots.api", fromlist=["app"]).app)
+    assert api.get("/api/symbols").json()[0]["times"][days[1]] == ["10:00", "10:30", "11:00", "11:30", "12:00", "12:30"]
+    q = {"symbol": "DEMO", "date": days[1] + " 11:00"}
+    for p in ("vol", "gex"):
+        assert [r[0] for r in api.get(f"/api/{p}", params=q).json()["history"]] == [days[0], q["date"]]
+    assert [r[0][11:] for r in api.get("/api/gex", params=q).json()["today"]] == ["10:00", "10:30", "11:00"]
+    legs = api.post("/api/resolve", json={**q, "strategy": "iron_condor", "dte": 20}).json()
+    r = api.post("/api/analyze", json={**q, "legs": legs, "days": 2}).json()
+    assert r["when"].endswith(" 11:00") and r["prob"] > 0
+    assert api.get("/api/chain", params={**q, "date": days[1] + " 14:00"}).status_code == 400  # after an early close
+    api.delete("/api/symbols/DEMO")
+    assert c.execute("SELECT (SELECT COUNT(*) FROM intraday) + (SELECT COUNT(*) FROM intraday_days)").fetchone()[0] == 0
+
+
+def test_stopped_intraday_day_is_not_half_saved(day_trading):
+    c, _, fake, get, _ = day_trading
+    stop = lambda: any(isinstance(x, tuple) for x in fake.calls)  # once the first intraday request was made
+    r = get(interval="5m", cancelled=stop)
+    assert r["snapshots"] == 0 and c.execute("SELECT COUNT(*) FROM intraday").fetchone()[0] == 0
 
 
 def test_theta_errors_hide_credentials(monkeypatch):

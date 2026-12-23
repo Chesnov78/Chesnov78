@@ -25,7 +25,8 @@ another port). With no data yet, choose **Load sample data** on the Data tab to 
 
 1. Pick a date, then load a strategy or click prices in the chain. Nothing is traded yet.
 2. Watch the risk graph while you change strikes, expiries and quantities, or move the date and volatility sliders.
-3. **Open trade**, then step the date forward (`+1`, or the `[` and `]` keys).
+3. **Open trade**, then step the date forward (`+1`, or the `[` and `]` keys). With intraday data loaded, choose a
+   time next to the date, or step through snapshots with `◂` and `▸` (keys `,` and `.`).
 4. Adjust: **Close** or **Roll** a leg, or click more prices. The graph shows the result before you execute it.
    **Undo last change** takes back the latest execution.
 
@@ -43,6 +44,12 @@ python -m ots massive SPY
 **Theta Data** supplies daily closing quotes and open interest. Theta lists open interest from the Value plan up.
 Each day is saved as it arrives, so a stopped download resumes where it left off. Days already stored are skipped,
 even if you ask for longer expiries.
+
+**Intraday:** set **Detail** to 5, 15, 30 or 60 minutes, or add `--interval 30m` to the command. Whole chains are
+saved at each time between the open and the close, for completed days only. Expect 10 to 60 seconds per day of
+history, so start with a week and short expiries. SPX holds the monthly expiries; weeklies and 0DTE are under SPXW.
+Index prices come from Theta Data and stock prices from Massive; without them the price is estimated from
+put-call parity.
 
 **Massive** saves the current chain only. It is also the fallback for underlying prices when your Theta plan has
 none. Its options day-aggregate flat files can be imported by hand with `--symbol`, but have no bid/ask or open interest.
@@ -66,7 +73,7 @@ Files are CSV, optionally `.gz` or `.zip`. Column names are recognised automatic
 - **Open interest** is needed for gamma exposure.
 - **Underlying price** is used if present. Otherwise it is estimated from put-call parity until you import a
   price file with `date` and `close` columns.
-- **Intraday files** keep the last snapshot of each day.
+- **Intraday files** keep the last snapshot of each day. Intraday history comes from Theta Data only.
 - Prices must not be split-adjusted unless strikes are too.
 - SPX and SPXW share strikes on monthly expiries. Import them as separate symbols or one overwrites the other.
 
@@ -86,7 +93,11 @@ If a provider's columns are not recognised, add their names to `ALIASES` or `QUO
 - **Backtests:** entries, exits and fills use the same daily snapshot, so a stop can fill past its level. IV rank
   uses past data only. A trade closes in full when its first leg expires.
 
-Data is one snapshot per day, so trades step day by day, not intraday. Not modelled: margin, early assignment, dividends on shares, interest on cash.
+- **Intraday:** time to expiry counts down to 16:00 New York time on the expiry date. Gamma exposure uses open
+  interest published that morning, so it does not see positions opened during the day. Backtests, IV rank and
+  realised volatility use daily closes.
+
+All expiries settle at the closing price. Real monthly SPX options settle on that morning's opening prices. Not modelled: margin, early assignment, dividends on shares, interest on cash.
 
 ## Development
 

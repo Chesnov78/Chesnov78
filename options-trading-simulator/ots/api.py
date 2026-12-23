@@ -117,6 +117,7 @@ class Download(BaseModel):
     symbol: str = Field(min_length=1, max_length=12)
     start: dt.date | None = None
     end: dt.date | None = None
+    interval: Literal["day", "1h", "30m", "15m", "5m"] = "day"
     max_dte: int = Field(90, ge=1, le=1500)
     rate: float = Field(0.04, ge=0, le=0.2)
 
@@ -131,9 +132,12 @@ def _download(req):
         if req.provider == "massive":
             JOB["result"] = providers.download_massive(con, req.symbol, req.rate)
         else:
-            JOB["result"] = providers.download_theta(
-                con, req.symbol, req.start, req.end or dt.date.today(), req.max_dte, req.rate,
-                progress=lambda i, n, d: JOB.update(done=i, total=n, date=d), cancelled=JOB_CANCEL.is_set)
+            run, extra = providers.download_theta, {}
+            if req.interval != "day":
+                run, extra = providers.download_intraday, {"interval": req.interval}
+            JOB["result"] = run(
+                con, req.symbol, req.start, req.end or dt.date.today(), max_dte=req.max_dte, rate=req.rate,
+                progress=lambda i, n, d: JOB.update(done=i, total=n, date=d), cancelled=JOB_CANCEL.is_set, **extra)
     except ValueError as e:  # ProviderError and ImportError_ carry user-facing messages
         JOB["error"] = str(e)
     except Exception as e:
@@ -177,6 +181,9 @@ def symbols(con=Depends(db)):
         out[-1]["dates"].append(r["date"])
     for s in out:
         s["quotes"] = con.execute("SELECT COUNT(*) FROM quotes WHERE symbol=?", (s["symbol"],)).fetchone()[0]
+        s["times"] = {}
+        for r in con.execute("SELECT moment FROM intraday WHERE symbol=? ORDER BY moment", (s["symbol"],)):
+            s["times"].setdefault(r["moment"][:10], []).append(r["moment"][11:])
     return out
 
 
@@ -197,7 +204,7 @@ def load_demo(con=Depends(db)):
 @app.delete("/api/symbols/{symbol}")
 def delete_symbol(symbol: str, con=Depends(db)):
     con.execute("DELETE FROM transactions WHERE trade_id IN (SELECT id FROM trades WHERE symbol=?)", (symbol,))
-    for table in ("quotes", "underlying", "daily", "trades"):
+    for table in ("quotes", "underlying", "daily", "intraday", "intraday_days", "trades"):
         con.execute(f"DELETE FROM {table} WHERE symbol=?", (symbol,))
     con.commit()
     return {"ok": True}
@@ -208,7 +215,7 @@ def chain(symbol: str, date: str, expiry: str | None = None, con=Depends(db)):
     market = Market(con, symbol)
     market.require_date(date)
     df = market.chain(date)
-    df = df[df["dte"] > 0]
+    df = df[df["t"] > 0]
     expiries = df[["expiry", "dte"]].drop_duplicates().to_dict("records")
     if expiries and expiry not in [e["expiry"] for e in expiries]:
         expiry = min(expiries, key=lambda e: abs(e["dte"] - 30))["expiry"]
@@ -293,8 +300,11 @@ def vol(symbol: str, date: str, con=Depends(db)):
 def gex(symbol: str, date: str, max_dte: int | None = None, con=Depends(db)):
     market = Market(con, symbol)
     market.require_date(date)
-    hist = con.execute("SELECT date, net_gex FROM daily WHERE symbol=? AND date<=? ORDER BY date", (symbol, date))
-    return {"spot": market.spots[date], "history": [list(r) for r in hist],
+    hist = analytics.daily_until(con, symbol, date)
+    return {"spot": market.spots[date], "history": hist[["date", "net_gex"]].to_numpy().tolist(),
+            "today": [list(r) for r in con.execute(
+                "SELECT moment, net_gex FROM intraday WHERE symbol=? AND moment>? AND moment<=? ORDER BY moment",
+                (symbol, date[:10], analytics.order(date)))],
             **analytics.gamma_exposure(market.chain(date), market.spots[date], max_dte)}
 
 

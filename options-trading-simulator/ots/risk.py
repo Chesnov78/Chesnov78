@@ -6,7 +6,7 @@ from scipy.special import ndtr
 
 from . import pricing
 from .analytics import MULTIPLIER
-from .market import GREEKS, days_between
+from .market import GREEKS, days_between, years_between
 from .portfolio import merge, option_contracts
 
 SLICES = (-10, -5, -3, -2, -1, 0, 1, 2, 3, 5, 10)
@@ -14,12 +14,12 @@ SLICES = (-10, -5, -3, -2, -1, 0, 1, 2, 3, 5, 10)
 
 def _inputs(market, leg, date):
     """(iv, r, q) used to reprice a leg. A contract without its own IV borrows the nearest strike's."""
-    where = "FROM quotes WHERE symbol=? AND expiry=? AND iv IS NOT NULL AND date"
-    row = (market.con.execute(f"SELECT iv, r, q {where}=? ORDER BY ABS(strike-?), type<>? LIMIT 1",
-                              (market.symbol, leg["expiry"], date, leg["strike"], leg["type"])).fetchone())
-    mark = market.mark(leg, date)
-    if row is None:
+    df, mark = market.chain(date), market.mark(leg, date)
+    df = df[(df["expiry"] == leg["expiry"]) & df["iv"].notna()]
+    if df.empty:
         return mark["iv"] or 0.0, 0.0, 0.0
+    gap = (df["strike"] - leg["strike"]).abs() + 1e-6 * (df["type"] != leg["type"])  # same type wins a tie
+    row = df.loc[gap.idxmin()]
     return mark["iv"] or row["iv"], row["r"], row["q"]
 
 
@@ -36,10 +36,12 @@ def analyze(market, date, held, pending, realized=0.0, fees=0.0, commission=0.0,
     base -= sum(l["qty"] * MULTIPLIER * l["price"] for l in both)
     legs = merge(both)
     options = [l for l in legs if l["type"] != "S"]
-    front = min((l["expiry"] for l in options), default=date)
+    front = min((l["expiry"] for l in options), default=date[:10])
     span = days_between(date, front)
     days = max(0, min(int(days), span))
-    when = (Date.fromisoformat(date) + timedelta(days=days)).isoformat()
+    # Keep the time of day, except that the last day is the front expiry's close.
+    when = date if not days else front if days == span else (
+        (Date.fromisoformat(date[:10]) + timedelta(days=days)).isoformat() + date[10:])
     inputs = [None if l["type"] == "S" else _inputs(market, l, date) for l in legs]
 
     def curve(s, on, shift, greeks=False):
@@ -51,7 +53,7 @@ def analyze(market, date, held, pending, realized=0.0, fees=0.0, commission=0.0,
                 total += n * s
                 sums["delta"] += n
                 continue
-            args = (s, l["strike"], days_between(on, l["expiry"]) / 365, i[1], i[2],
+            args = (s, l["strike"], years_between(on, l["expiry"]), i[1], i[2],
                     max(i[0] + shift, 0.01) if i[0] else 0.0, l["type"] == "C")
             total += n * pricing.price(*args)
             if greeks:
@@ -72,8 +74,7 @@ def analyze(market, date, held, pending, realized=0.0, fees=0.0, commission=0.0,
     end = curve(wide, front, iv_shift)
     slope = sum(l["qty"] for l in legs if l["type"] != "P")
     cross = np.nonzero(np.sign(end[:-1]) * np.sign(end[1:]) < 0)[0]
-    row = market.con.execute("SELECT iv30 FROM daily WHERE symbol=? AND date=?", (market.symbol, date)).fetchone()
-    sd = (row["iv30"] or 0) * np.sqrt(span / 365)
+    sd = (market.iv30(date) or 0) * np.sqrt(years_between(date, front) if options else 0)
     prob = None
     if sd > 0 and legs:
         cdf = ndtr((np.log(wide / spot) + sd * sd / 2) / sd)
