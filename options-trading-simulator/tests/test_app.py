@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from ots import analytics, backtest, demo, desktop, events, intraday, margin, portfolio, pricing, providers, ranges, risk
+from ots import analytics, backtest, combined, demo, desktop, events, intraday, margin, portfolio, pricing, providers, ranges, risk
 from ots.db import connect
 from ots.importer import ImportError_, import_file, normalize
 from ots.market import Market, MarketError
@@ -367,6 +367,80 @@ def test_margin_of_a_spread_on_the_risk_graph(con):
     assert naked[0]["margin"] > naked[5]["margin"] > naked[-1]["margin"]  # a fall raises a short put's margin
 
 
+# ---- whole portfolio
+
+@pytest.fixture()
+def two_symbols(tmp_path, dbfile):
+    """DEMO under two names, so that one trade can sit in each."""
+    path = tmp_path / "two.db"
+    shutil.copy(dbfile, path)
+    c = connect(path)
+    c.execute("DELETE FROM transactions")
+    c.execute("DELETE FROM trades")
+    for table in ("quotes", "daily", "underlying"):
+        names = [r["name"] for r in c.execute(f"PRAGMA table_info({table})") if r["name"] != "symbol"]
+        c.execute(f"INSERT INTO {table} (symbol,{','.join(names)}) SELECT 'TWIN',{','.join(names)} FROM {table} WHERE symbol='DEMO'")
+    c.commit()
+    d = Market(c, "DEMO").dates[60]
+    for symbol, name, dte in (("DEMO", "bull_put_spread", 30), ("TWIN", "long_call", 45)):
+        portfolio.execute(c, symbol, d, resolve(Market(c, symbol), d, TEMPLATES[name][1], dte), name=name, slippage=0, commission=0)
+    return c, d
+
+
+def test_portfolio_adds_up_to_its_trades(two_symbols):
+    c, d = two_symbols
+    p = combined.analyze(c, d, iv_shift=.03)
+    at = p["x"].index(0.0)
+    assert p["today"][at] == pytest.approx(0, abs=1e-6)  # measured from now
+    assert np.allclose(p["scenario"], np.sum([t["scenario"] for t in p["trades"]], axis=0))
+    spread = next(t for t in p["trades"] if t["symbol"] == "DEMO")
+    m = Market(c, "DEMO")
+    held = portfolio.list_trades(c, "DEMO", d)[0]
+    alone = risk.analyze(m, d, held["legs"], [], days=p["days"], iv_shift=.03)
+    for pct in (-10, 5):  # the same trade on its own risk graph
+        mine = spread["slices"][combined.SLICES.index(pct)]
+        assert mine == pytest.approx(next(s["scenario"] for s in alone["slices"] if s["pct"] == pct) - alone["pnl"], abs=.01)
+    assert p["regt"] == pytest.approx(sum(s["regt"] for s in p["symbols"]))
+    row = p["grid"]["values"][combined.GRID_SHIFTS.index(0)]
+    flat = combined.analyze(c, d)
+    assert row[combined.GRID_MOVES.index(5)] == pytest.approx(flat["slices"][combined.SLICES.index(5)]["scenario"])
+    tiny = combined.analyze(c, d, days=0, width=.001)
+    assert tiny["today"][-1] == pytest.approx(tiny["sums"]["one_pct"] * .1, rel=.02)
+
+
+def test_portfolio_without_a_trade_and_with_betas(two_symbols):
+    c, d = two_symbols
+    both = combined.analyze(c, d, days=5)
+    call = next(t for t in both["trades"] if t["symbol"] == "TWIN")
+    rest = combined.analyze(c, d, days=5, exclude=[call["id"]])
+    assert np.allclose(np.array(both["scenario"]) - rest["scenario"], call["scenario"])
+    assert rest["regt"] < both["regt"] and len(rest["trades"]) == 2
+    assert next(s for s in rest["symbols"] if s["symbol"] == "TWIN")["regt"] == 0
+    twice = combined.analyze(c, d, days=5, betas={"TWIN": 2.0})
+    fast = next(t for t in twice["trades"] if t["symbol"] == "TWIN")["slices"]
+    assert fast[combined.SLICES.index(5)] == pytest.approx(call["slices"][combined.SLICES.index(10)])
+    assert combined.analyze(c, d, exclude=[t["id"] for t in both["trades"]])["regt"] == 0
+    assert combined.analyze(c, Market(c, "DEMO").dates[0])["trades"] == []
+
+
+def test_portfolio_uses_the_last_prices_of_a_symbol_without_data(two_symbols):
+    c, d = two_symbols
+    c.execute("DELETE FROM daily WHERE symbol='TWIN' AND date>?", (d,))
+    later = Market(c, "DEMO").dates[63]
+    seen = {s["symbol"]: s for s in combined.analyze(c, later)["symbols"]}
+    assert (seen["TWIN"]["as_of"], seen["TWIN"]["old"], seen["DEMO"]["old"]) == (d, True, False)
+
+
+def test_beta_is_recovered(fresh):
+    rng, days = np.random.default_rng(1), [d.date().isoformat() for d in pd.bdate_range("2025-01-02", periods=300)]
+    market = np.exp(np.cumsum(rng.normal(0, .01, 300)))
+    own = np.exp(1.5 * np.log(market) + np.cumsum(rng.normal(0, .002, 300)))
+    for symbol, closes in (("SPX", market * 6000), ("AAA", own * 50)):
+        ranges.save(fresh, symbol, [(d, p, p, p, p) for d, p in zip(days, map(float, closes))])
+    assert combined.beta(fresh, "AAA", days[-1]) == pytest.approx(1.5, abs=.06)
+    assert combined.beta(fresh, "SPY", days[-1]) == 1 and combined.beta(fresh, "AAA", days[40]) is None
+
+
 # ---- event calendar
 
 @pytest.fixture()
@@ -573,6 +647,8 @@ def test_api(dbfile, monkeypatch, con):
     legs = api.post("/api/resolve", json={**q, "strategy": "iron_condor", "dte": 30}).json()
     assert api.post("/api/analyze", json={**q, "legs": legs, "days": 5}).json()["max_loss"] < 0
     tid = api.post("/api/trades", json={**q, "legs": legs}).json()["id"]
+    whole = api.post("/api/portfolio", json={"date": q["date"], "betas": {"DEMO": 1.2}}).json()
+    assert [t["id"] for t in whole["trades"]] == [tid] and whole["worst"]["pnl"] < 0
     undo_all = [{**l, "qty": -l["qty"]} for l in legs]
     assert api.post("/api/analyze", json={**q, "legs": undo_all, "trade_id": tid}).json()["span"] == 0
     assert api.post("/api/trades", json={**q, "legs": undo_all, "trade_id": tid}).status_code == 200

@@ -1,5 +1,6 @@
 import { h, num, pct, usd, compact, signClass, tile, table, chart, heatmap } from "./ui.js";
 import { explorerTab } from "./explorer.js";
+import { portfolioTab } from "./portfolio.js";
 import { rangeTab } from "./range.js";
 import { calendarTab, chartMarks, LEGEND } from "./calendar.js";
 import { columns, grid, START_VIEW } from "./map3d.js";
@@ -297,7 +298,7 @@ async function backtestTab() {
 // ---- shell
 
 const ctx = { state, api, act, render, card, field, numberInput, select, toast, here, costFields, marginRate };
-const TABS = { explore: ["Explorer", () => explorerTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], range: ["ATR", () => rangeTab(ctx)], events: ["Calendar", () => calendarTab(ctx)], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
+const TABS = { explore: ["Explorer", () => explorerTab(ctx)], portfolio: ["Portfolio", () => portfolioTab(ctx)], vol: ["Volatility", volTab], gamma: ["Gamma exposure", gammaTab], range: ["ATR", () => rangeTab(ctx)], events: ["Calendar", () => calendarTab(ctx)], backtest: ["Backtest", backtestTab], data: ["Data", dataTab] };
 function go(tab) { state.tab = tab; render(); }
 function syncClock() {
   const now = times(day());

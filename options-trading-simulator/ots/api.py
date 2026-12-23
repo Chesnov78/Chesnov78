@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import analytics, backtest, demo, events, margin, portfolio, providers, ranges, risk
+from . import analytics, backtest, combined, demo, events, margin, portfolio, providers, ranges, risk
 from .db import connect
 from .importer import ImportError_, import_file
 from .market import Market, MarketError
@@ -115,6 +115,16 @@ class Backtest(BaseModel):
     margin_rate: float | None = Field(None, ge=0.1, le=1)
     avoid: Literal["none", "major", "fomc", "cpi", "jobs"] = "none"
     avoid_days: int = Field(3, ge=1, le=30)
+
+
+class Portfolio(BaseModel):
+    date: str
+    days: int | None = Field(None, ge=0)
+    iv_shift: float = Field(0, ge=-1, le=2)
+    width: float = Field(0.15, gt=0, le=0.5)
+    exclude: list[int] = []
+    betas: dict[str, float] = {}
+    margin_rate: float | None = Field(None, ge=0.1, le=1)
 
 
 class NewEvent(BaseModel):
@@ -283,6 +293,12 @@ def analyze(s: Scenario, con=Depends(db)):
             "account": margin.position(market, s.date, portfolio.merge([*held, *pending, *others]), s.margin_rate)
             if others else None,
             "margin_rate": s.margin_rate or margin.default_rate(s.symbol), "stress": margin.stress_range(s.symbol)}
+
+
+@app.post("/api/portfolio")
+def whole_portfolio(p: Portfolio, con=Depends(db)):
+    """Risk of all open trades, whatever their symbol."""
+    return combined.analyze(con, **p.model_dump())
 
 
 @app.get("/api/trades")

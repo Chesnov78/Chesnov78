@@ -30,6 +30,14 @@ another port). With no data yet, choose **Load sample data** on the Data tab to 
 4. Adjust: **Close** or **Roll** a leg, or click more prices. The graph shows the result before you execute it.
    **Undo last change** takes back the latest execution.
 
+## Portfolio
+
+The **Portfolio** tab puts every open trade, whatever its symbol, on one graph. The horizontal axis is the percentage
+move of the S&P 500, and each symbol moves by its beta times that. It shows the change from now, today and on a later
+date, the total margin, which trades offset each other, and a table of price moves combined with volatility changes.
+Untick a trade to see the portfolio without it. Beta is measured on daily prices where SPX or SPY history is loaded;
+otherwise it is assumed to be 1, and you can set your own.
+
 ## Margin
 
 The Explorer shows the account equity a position ties up, before you open it, and **Price slices** shows how that
