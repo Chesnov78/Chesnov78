@@ -1,7 +1,9 @@
 """HTTP API and static UI."""
+import datetime as dt
 import math
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Literal
 
@@ -11,7 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import analytics, backtest, demo, portfolio
+from . import analytics, backtest, demo, portfolio, providers
 from .db import connect
 from .importer import ImportError_, import_file
 from .market import Market, MarketError, payoff
@@ -38,6 +40,7 @@ app = FastAPI(title="Options Trading Simulator", default_response_class=SafeJSON
 
 
 @app.exception_handler(MarketError)
+@app.exception_handler(providers.ProviderError)
 @app.exception_handler(ImportError_)
 def user_error(_: Request, exc: Exception):
     return JSONResponse({"detail": str(exc)}, status_code=400)
@@ -106,6 +109,62 @@ class Backtest(BaseModel):
     min_iv_rank: float | None = Field(None, ge=0, le=100)
     max_iv_rank: float | None = Field(None, ge=0, le=100)
     gex: Literal["any", "positive", "negative"] = "any"
+
+
+class Download(BaseModel):
+    provider: Literal["theta", "massive"]
+    symbol: str = Field(min_length=1, max_length=12)
+    start: dt.date | None = None
+    end: dt.date | None = None
+    max_dte: int = Field(90, ge=1, le=1500)
+    rate: float = Field(0.04, ge=0, le=0.2)
+
+
+JOB = {"running": False, "done": 0, "total": 0, "date": None, "result": None, "error": None}
+JOB_LOCK, JOB_CANCEL = threading.Lock(), threading.Event()
+
+
+def _download(req):
+    con = connect()
+    try:
+        if req.provider == "massive":
+            JOB["result"] = providers.download_massive(con, req.symbol, req.rate)
+        else:
+            JOB["result"] = providers.download_theta(
+                con, req.symbol, req.start, req.end or dt.date.today(), req.max_dte, req.rate,
+                progress=lambda i, n, d: JOB.update(done=i, total=n, date=d), cancelled=JOB_CANCEL.is_set)
+    except ValueError as e:  # ProviderError and ImportError_ carry user-facing messages
+        JOB["error"] = str(e)
+    except Exception as e:
+        JOB["error"] = f"Download failed ({type(e).__name__}). Days already saved are kept."
+        raise
+    finally:
+        con.close()
+        JOB["running"] = False
+
+
+@app.get("/api/download")
+def download_status():
+    return {**JOB, "configured": providers.configured()}
+
+
+@app.post("/api/download")
+def start_download(req: Download):
+    if req.provider == "theta" and not req.start:
+        raise MarketError("Choose a start date.")
+    with JOB_LOCK:
+        if JOB["running"]:
+            raise MarketError("A download is already running.")
+        JOB.update(running=True, done=0, total=0, date=None, result=None, error=None)
+        JOB_CANCEL.clear()
+        threading.Thread(target=_download, args=(req,), daemon=True).start()
+    return {"ok": True}
+
+
+@app.post("/api/download/stop")
+def stop_download():
+    JOB_CANCEL.set()
+    return {"ok": True}
 
 
 @app.get("/api/symbols")

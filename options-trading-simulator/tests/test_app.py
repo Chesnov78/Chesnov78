@@ -1,3 +1,4 @@
+import datetime as dt
 import io
 
 import numpy as np
@@ -5,7 +6,7 @@ import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
-from ots import analytics, backtest, demo, portfolio, pricing
+from ots import analytics, backtest, demo, portfolio, pricing, providers
 from ots.db import connect
 from ots.importer import ImportError_, import_file, normalize
 from ots.market import Market, MarketError, payoff
@@ -234,3 +235,75 @@ def test_api(dbfile, monkeypatch, con):
     assert api.get("/api/chain", params={**q, "date": "1999-01-01"}).status_code == 400
     assert api.post("/api/backtest", json={"symbol": "DEMO", "legs": [{"type": "S", "qty": 1}]}).status_code == 400
     assert "<title>" in api.get("/").text
+
+
+# ---- providers
+
+class FakeTheta:
+    """Serves demo chains in the shape of Theta's v3 responses."""
+    def __init__(self, raw):
+        self.raw, self.calls = raw, []
+
+    def _day(self, symbol, start_date, end_date, expiration, max_dte):
+        assert start_date == end_date and expiration == "*"
+        d = self.raw[self.raw["quote_date"] == start_date.isoformat()]
+        if d.empty:
+            raise type("NoDataFoundError", (Exception,), {})()
+        return d.assign(right=d["option_type"].map({"C": "CALL", "P": "PUT"}))
+
+    def option_history_eod(self, **kw):
+        self.calls.append(kw["start_date"])
+        return self._day(**kw)[["expiration", "strike", "right", "bid", "ask", "volume"]]
+
+    def option_history_open_interest(self, **kw):
+        return self._day(**kw)[["expiration", "strike", "right", "open_interest"]].iloc[::-1]
+
+    def stock_history_eod(self, symbol, start_date, end_date):
+        d = self.raw.drop_duplicates("quote_date")
+        return pd.DataFrame({"created": pd.to_datetime(d["quote_date"] + " 17:15"), "close": d["underlying_price"]})
+
+
+def test_theta_download_matches_file_import_and_resumes(tmp_path, raw, con):
+    c, days = connect(tmp_path / "x.db"), sorted(raw["quote_date"].unique())[:6]
+    fake = FakeTheta(raw[raw["quote_date"].isin(set(days) - {days[2]})])  # days[2] acts as a holiday
+    ask = lambda end: providers.download_theta(c, "demo", dt.date.fromisoformat(days[0]), dt.date.fromisoformat(end),
+                                               client=fake)
+    assert ask(days[3])["days"] == 3
+    assert ask(days[5])["days"] == 2
+    assert fake.calls.count(dt.date.fromisoformat(days[0])) == 1
+    q = "SELECT * FROM daily WHERE date=?"
+    assert tuple(c.execute(q, (days[5],)).fetchone()) == pytest.approx(tuple(con.execute(q, (days[5],)).fetchone()))
+
+
+def test_theta_errors_hide_credentials(monkeypatch):
+    monkeypatch.setattr(providers, "ENV_FILE", "/nonexistent")
+    monkeypatch.delenv("THETADATA_API_KEY", raising=False)
+    monkeypatch.delenv("THETADATA_CREDENTIALS_FILE", raising=False)
+    with pytest.raises(providers.ProviderError, match="THETADATA_API_KEY"):
+        providers.theta_client()
+
+
+def test_massive_snapshot_pages_and_import(monkeypatch, tmp_path):
+    def contract(kind, bid):
+        return {"details": {"ticker": f"O:XYZ260116{kind[0].upper()}00100000", "expiration_date": "2026-01-16",
+                            "strike_price": 100, "contract_type": kind, "shares_per_contract": 100},
+                "last_quote": {"bid": bid, "ask": bid + .2, "last_updated": 1765573200000000000},
+                "open_interest": 50, "implied_volatility": .3, "underlying_asset": {"price": 101}}
+    pages = {None: {"results": [contract("call", 4)], "next_url": providers.MASSIVE + "/next"},
+             "/next": {"results": [contract("put", 3)]}}
+    monkeypatch.setattr(providers, "massive_get", lambda url: pages["/next" if url.endswith("/next") else None])
+    c = connect(tmp_path / "x.db")
+    assert providers.download_massive(c, "XYZ")["quotes"] == 2
+    assert c.execute("SELECT date, spot FROM daily").fetchone()[:] == ("2025-12-12", 101)
+
+
+def test_massive_key_only_goes_to_massive(monkeypatch):
+    monkeypatch.setenv("MASSIVE_API_KEY", "secret")
+    with pytest.raises(providers.ProviderError, match="unexpected site"):
+        providers.massive_get("https://api.massive.com.evil.example/x")
+
+
+def test_symbol_selects_rows_in_whole_market_files():
+    _, df = normalize(pd.read_csv(csv("ticker,close,window_start\nO:SPY240216C00470000,8,1704171600000000000\n"
+                                      "O:QQQ240216C00400000,9,1704171600000000000\n")), "SPY")
+    assert df["strike"].tolist() == [470]

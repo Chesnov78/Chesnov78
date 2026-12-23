@@ -8,3 +8,5 @@ data/
 *.csv
 *.csv.gz
 *.zip
+.env
+creds.txt

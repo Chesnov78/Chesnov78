@@ -95,6 +95,10 @@ def normalize(df, symbol=None):
     if col["contract"] is not None:
         parts = df[col["contract"]].astype("string").str.strip().str.extract(OCC)
         if len(parts) and parts[0].notna().mean() > 0.5:
+            # Contract symbols name their own underlying, so a given symbol selects rows (whole-market files).
+            if symbol:
+                keep = parts[0] == symbol
+                df, parts = df[keep.fillna(False)], parts[keep.fillna(False)]
             occ = parts
     wide = _find(columns, ["cbid", "cbidpx", "callbid", "callbidprice"]) is not None
     is_options = occ is not None or (col["strike"] is not None and col["expiry"] is not None
@@ -110,7 +114,7 @@ def normalize(df, symbol=None):
     if symbol:
         sym = pd.Series(symbol, index=df.index, dtype="string")
     sym = sym.str.upper().str.strip().str.lstrip("^$")
-    if sym.isna().all():
+    if len(sym) and sym.isna().all():
         raise ImportError_("The file has no underlying symbol column. Enter the symbol and import again.")
     base = pd.DataFrame({"symbol": sym, "stamp": stamp, "date": stamp.dt.strftime("%Y-%m-%d")})
 
@@ -165,13 +169,14 @@ def _rows(df):
 
 
 def import_file(con, source, symbol=None, rate=0.04, chunksize=200_000, compression="infer"):
-    """Import one file and recompute analytics for every affected day. All or nothing."""
+    """Import one file (or a DataFrame) and recompute analytics for every affected day. All or nothing."""
     symbol = (symbol or "").strip().upper().lstrip("^$") or None
     stats = {"rows_read": 0, "quotes": 0, "dropped": 0, "prices": 0, "days": 0}
     touched, warnings, iv_scale, seen_oi = set(), [], None, False
     try:
-        for chunk in pd.read_csv(source, chunksize=chunksize, compression=compression,
-                                 skipinitialspace=True, low_memory=False):
+        chunks = [source] if isinstance(source, pd.DataFrame) else pd.read_csv(
+            source, chunksize=chunksize, compression=compression, skipinitialspace=True, low_memory=False)
+        for chunk in chunks:
             stats["rows_read"] += len(chunk)
             kind, df = normalize(chunk, symbol)
             if kind == "prices":

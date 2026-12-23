@@ -14,9 +14,27 @@ pip install -r requirements.txt
 python -m ots
 ```
 
-Open http://127.0.0.1:8000. With no data yet, choose **Load sample data** to get a made-up symbol, DEMO.
+Open http://127.0.0.1:8000 (if that port is taken, start with `python -m ots serve --port 8010`). With no data yet, choose **Load sample data** to get a made-up symbol, DEMO.
 
-## Your data
+## Theta Data and Massive
+
+1. Copy `.env.example` to `.env` and paste your keys into it. Git ignores `.env`; never commit it.
+2. For Theta Data, run `pip install -r requirements-theta.txt` (Python 3.12 or newer). Theta Terminal is not needed.
+3. Restart the app and use **Data → Download from your provider**, or the command line:
+
+```bash
+python -m ots theta SPY --start 2025-01-01 --max-dte 90
+python -m ots massive SPY
+```
+
+**Theta Data** supplies daily closing quotes and open interest. Theta lists open interest from the Value plan up.
+Each day is saved as it arrives, so a stopped download resumes where it left off. Days already stored are skipped,
+even if you ask for longer expiries.
+
+**Massive** saves the current chain only. It is also the fallback for underlying prices when your Theta plan has
+none. Its options day-aggregate flat files can be imported by hand with `--symbol`, but have no bid/ask or open interest.
+
+## Files from any provider
 
 Import on the **Data** tab, or from the command line, which suits many or large files:
 

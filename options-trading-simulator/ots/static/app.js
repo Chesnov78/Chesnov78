@@ -100,7 +100,39 @@ async function dataTab() {
       await api(`symbols/${encodeURIComponent(q.symbol)}`, { method: "DELETE" }); state.legs = []; state.runs = []; await loadSymbols(); render();
     }) }, "Delete")])) : h("div", { class: "empty" }, "No data yet. Import a file or load the sample data."));
   renderList();
+
+  // Provider downloads run on the server, so leaving this tab does not stop them.
+  const job = await api("download");
+  const past = new Date(); past.setMonth(past.getMonth() - 3);
+  const dl = { symbol: h("input", { placeholder: "e.g. SPY", size: 8 }), start: h("input", { type: "date", value: past.toISOString().slice(0, 10) }),
+    end: h("input", { type: "date", value: new Date().toISOString().slice(0, 10) }), dte: h("input", { type: "number", value: 90, min: 1 }) };
+  const status = h("div", { role: "status" });
+  const showJob = j => status.replaceChildren(...(j.running
+    ? [h("p", {}, j.total ? `Downloading ${j.date}: day ${j.done + 1} of ${j.total}. ` : "Connecting… ", h("button", { onclick: act(() => api("download/stop", { method: "POST" })) }, "Stop"))]
+    : j.error ? [h("p", { class: "note" }, j.error)]
+    : j.result ? [h("p", {}, `${j.result.symbol}: ${num(j.result.days, 0)} days and ${num(j.result.quotes, 0)} quotes saved.${j.result.already ? ` ${num(j.result.already, 0)} days were already here.` : ""}`), ...j.result.warnings.map(w => h("p", { class: "note" }, w))] : []));
+  const watch = async () => {
+    for (;;) {
+      const j = await api("download"); showJob(j);
+      if (!j.running) { await loadSymbols(j.result?.symbol); renderList(); syncClock(); return; }
+      await new Promise(r => setTimeout(r, 1000));
+      if (!status.isConnected) return;
+    }
+  };
+  const start = provider => act(async () => {
+    if (!dl.symbol.value.trim()) throw new Error("Enter a symbol.");
+    await api("download", { method: "POST", body: { provider, symbol: dl.symbol.value.trim(), start: dl.start.value || null, end: dl.end.value || null, max_dte: +dl.dte.value || 90, rate: rate.value / 100 } });
+    await watch();
+  });
+  showJob(job);
+  if (job.running) setTimeout(() => watch().catch(e => toast(e.message)), 500);
+  const missing = [["theta", "THETADATA_API_KEY"], ["massive", "MASSIVE_API_KEY"]].filter(([k]) => !job.configured[k]).map(([, v]) => v);
   return [
+    card("Download from your provider", "Theta Data fills in daily history with open interest. Massive saves the current chain only.",
+      missing.length > 0 && h("p", { class: "note" }, `To connect, add ${missing.join(" and ")} to the .env file in the project folder.`),
+      h("div", { class: "row" }, field("Symbol", dl.symbol), field("From", dl.start), field("To", dl.end), field("Longest expiry (days)", dl.dte),
+        h("button", { class: "primary", disabled: !job.configured.theta, onclick: start("theta") }, "Download from Theta Data"),
+        h("button", { disabled: !job.configured.massive, onclick: start("massive") }, "Save today's chain from Massive")), status),
     card("Import option data", "CSV files from your provider (.csv, .txt, .gz or .zip). Columns are detected automatically: one row per contract, one row per strike with calls and puts side by side, or OCC contract symbols.",
       h("div", { class: "row" }, field("Files", file), field("Symbol (if not in the file)", symbol), field("Risk-free rate %", rate), h("button", { class: "primary", onclick: upload }, "Import")), log),
     card("Loaded data", null, list),
