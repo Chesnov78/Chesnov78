@@ -637,8 +637,47 @@ def test_bars_come_from_theta_then_massive(tmp_path, monkeypatch):
     monkeypatch.setattr(providers, "massive_get", lambda url: {"results": [
         {"t": dt.datetime(2026, 12, 21, 5, tzinfo=dt.timezone.utc).timestamp() * 1000, "o": 5, "h": 7, "l": 4, "c": 6}]})
     assert providers.download_bars(c, "SPXW", Client()) == len(asked) > 20 and asked[0][0] == "SPX"
+    assert c.execute("SELECT COUNT(*) FROM bars WHERE symbol='SPXW'").fetchone()[0] == len(asked)
     assert providers.download_bars(c, "SPY", Client()) == 1
     assert c.execute("SELECT date, high FROM bars WHERE symbol='SPY'").fetchone()[:] == ("2026-12-21", 7)
+
+
+def test_prices_stop_where_the_plan_does(tmp_path, monkeypatch):
+    c, floor, asked = connect(tmp_path / "f.db"), dt.date(2023, 1, 1), []
+    monkeypatch.setattr(providers, "last_complete_day", lambda: dt.date(2026, 12, 22))
+    monkeypatch.setattr(providers, "configured", lambda: {"theta": True, "massive": False})
+
+    class Client:
+        error = "index history requires a STANDARD subscription"
+
+        def index_history_eod(self, symbol, start_date, end_date):
+            asked.append(start_date)
+            if start_date < floor:
+                raise RuntimeError(self.error)
+            days = [d.date() for d in pd.bdate_range(start_date, end_date)]
+            return pd.DataFrame({"created": [f"{d} 17:15:06-05:00" for d in days], **{k: 2. for k in ("open", "high", "low", "close")}})
+    monkeypatch.setattr(providers, "_theta", lambda call, **kw: _refusing(call, **kw))
+
+    def _refusing(call, **kw):
+        try:
+            return call(**kw)
+        except RuntimeError as e:
+            raise providers.ProviderError(str(e))
+    span = lambda: c.execute("SELECT MIN(date), MAX(date), COUNT(*) FROM bars").fetchone()[:]
+    c.execute("INSERT INTO daily (symbol, date, spot) VALUES ('SPXW', '2026-09-23', 2)")
+    providers.download_bars(c, "SPXW", Client())
+    assert span()[0] == "2024-12-24"
+    c.execute("INSERT INTO daily (symbol, date, spot) VALUES ('SPXW', '2022-12-01', 2)")  # older options arrive
+    assert providers.download_bars(c, "SPXW", Client()) > 400
+    low, high, n = span()
+    assert low == "2023-01-02" and high == "2026-12-22" and n == len(pd.bdate_range(low, high))
+    asked.clear()
+    assert providers.download_bars(c, "SPXW", Client()) == 0 and len(asked) <= 2  # New Year's Day, then refused without an error
+    closes = providers.theta_closes(Client(), "SPXW", dt.date(2022, 12, 1), dt.date(2023, 3, 1))
+    assert "2023-02-15" in closes and min(closes) == "2023-01-02"
+    Client.error = "connection lost"
+    with pytest.raises(providers.ProviderError, match="connection lost"):  # a fault is not the end of the plan
+        providers.theta_closes(Client(), "SPXW", dt.date(2022, 12, 1), dt.date(2023, 3, 1))
 
 
 def test_price_file_with_highs_gives_bars(tmp_path):

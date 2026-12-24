@@ -162,51 +162,51 @@ def _theta(call, **kw):
         raise ProviderError(f"Theta Data: {detail or name} ({name})") from e
 
 
-def theta_closes(client, symbol, start, end):
-    """Daily closes of the underlying as {ISO date: close}, requested a month at a time."""
+def _theta_prices(client, symbol, start, end):
+    """Daily price tables of the underlying, by calendar month and newest first.
+
+    Plans reach back only so far, so an older month that the plan refuses ends the search and keeps the rest.
+    """
     call = client.index_history_eod if symbol in INDEX else client.stock_history_eod
-    out, a = {}, start
-    while a <= end:
-        b = min(a + dt.timedelta(days=27), end)
-        df = _theta(call, symbol=INDEX.get(symbol, symbol), start_date=a, end_date=b)
+    b, got = end, False
+    while b >= start:
+        a = max(b.replace(day=1), start)
+        try:
+            df = _theta(call, symbol=INDEX.get(symbol, symbol), start_date=a, end_date=b)
+        except ProviderError as e:
+            if got and "subscription" in str(e).lower():
+                return
+            raise
         if df is not None and len(df):
-            stamp = next((c for c in ("created", "timestamp", "date", "last_trade") if c in df), None)
-            if stamp is None or "close" not in df:
-                raise ProviderError("Theta Data returned underlying prices in an unknown format: " + ", ".join(df))
-            dates = [str(v)[:10] for v in df[stamp]]
-            out.update((d, float(c)) for d, c in zip(dates, df["close"]) if c > 0)
-        a = b + dt.timedelta(days=1)
+            got = True
+            yield df
+        b = a - dt.timedelta(days=1)
+
+
+def theta_closes(client, symbol, start, end):
+    """Daily closes of the underlying as {ISO date: close}."""
+    out = {}
+    for df in _theta_prices(client, symbol, start, end):
+        stamp = next((c for c in ("created", "timestamp", "date", "last_trade") if c in df), None)
+        if stamp is None or "close" not in df:
+            raise ProviderError("Theta Data returned underlying prices in an unknown format: " + ", ".join(df))
+        out.update((str(d)[:10], float(c)) for d, c in zip(df[stamp], df["close"]) if c > 0)
     return out
 
 
 def theta_bars(client, symbol, start, end):
-    """Daily (date, open, high, low, close), requested a month at a time."""
-    call = client.index_history_eod if symbol in INDEX else client.stock_history_eod
-    out, a = [], start
-    while a <= end:
-        b = min(a + dt.timedelta(days=27), end)
-        df = _theta(call, symbol=INDEX.get(symbol, symbol), start_date=a, end_date=b)
-        if df is not None and len(df):
-            missing = {"created", "open", "high", "low", "close"} - set(df)
-            if missing:
-                raise ProviderError(f"Theta Data response lacks {', '.join(sorted(missing))}.")
-            out += [(str(r.created)[:10], *(float(v) for v in (r.open, r.high, r.low, r.close)))
-                    for r in df.itertuples()]
-        a = b + dt.timedelta(days=1)
-    return out
+    """Daily (date, open, high, low, close), oldest first."""
+    out = []
+    for df in _theta_prices(client, symbol, start, end):
+        missing = {"created", "open", "high", "low", "close"} - set(df)
+        if missing:
+            raise ProviderError(f"Theta Data response lacks {', '.join(sorted(missing))}.")
+        out += [(str(r.created)[:10], *(float(v) for v in (r.open, r.high, r.low, r.close))) for r in df.itertuples()]
+    return sorted(out)
 
 
-def download_bars(con, symbol, client=None, years=2):
-    """Fill in daily highs and lows, from Theta Data or else Massive. Returns the number of days saved."""
-    end = last_complete_day()
-    have = con.execute("SELECT MIN(date), MAX(date) FROM bars WHERE symbol=?", (symbol,)).fetchone()
-    first = con.execute("SELECT MIN(date) FROM daily WHERE symbol=?", (symbol,)).fetchone()[0] or end.isoformat()
-    # A year before the first option day where possible, so that ATR works from the start.
-    start = min(dt.date.fromisoformat(first) - dt.timedelta(days=365), end - dt.timedelta(days=365 * years - 2))
-    if have[0] and have[0] <= (dt.date.fromisoformat(first) - dt.timedelta(days=200)).isoformat():
-        start = dt.date.fromisoformat(have[1]) + dt.timedelta(days=1)
-    if start > end:
-        return 0
+def _bars(symbol, start, end, client):
+    """Bars from the first provider that has them."""
     problems = []
     for source in ("theta", "massive"):
         if client is None and not configured()[source] or source == "massive" and not configured()["massive"]:
@@ -215,12 +215,40 @@ def download_bars(con, symbol, client=None, years=2):
             rows = theta_bars(client or theta_client(), symbol, start, end) if source == "theta" else massive_bars(
                 symbol, start, end)
             if rows:
-                return ranges.save(con, symbol, rows)
+                return rows
         except ProviderError as e:
             problems.append(str(e))
-    if problems or not have[0]:
-        raise ProviderError("No daily price history. " + (" ".join(problems) or "Add a Theta Data or Massive key to .env."))
-    return 0
+    if problems:
+        raise ProviderError("No daily price history. " + " ".join(problems))
+    return []
+
+
+def download_bars(con, symbol, client=None, years=2):
+    """Fill in daily highs and lows, from Theta Data or else Massive. Returns the number of days saved."""
+    end, day = last_complete_day(), dt.timedelta(days=1)
+    have = con.execute("SELECT MIN(date), MAX(date) FROM bars WHERE symbol=?", (symbol,)).fetchone()
+    first = con.execute("SELECT MIN(date) FROM daily WHERE symbol=?", (symbol,)).fetchone()[0] or end.isoformat()
+    first, recent = dt.date.fromisoformat(first), end - dt.timedelta(days=365 * years - 2)
+    # A year before the first option day where possible, so that ATR works from the start.
+    start = min(first - dt.timedelta(days=365), recent)
+    if not have[0]:
+        try:
+            rows = _bars(symbol, start, end, client)
+        except ProviderError:
+            if start == recent:
+                raise
+            rows = _bars(symbol, recent, end, client)  # Massive refuses a range that starts before its plan does
+        if not rows:
+            raise ProviderError("No daily price history. Add a Theta Data or Massive key to .env.")
+        return ranges.save(con, symbol, rows)
+    oldest, newest = map(dt.date.fromisoformat, have)
+    saved = ranges.save(con, symbol, _bars(symbol, newest + day, end, client)) if newest < end else 0
+    if oldest > first - dt.timedelta(days=200):
+        try:
+            saved += ranges.save(con, symbol, _bars(symbol, start, oldest - day, client))
+        except ProviderError:
+            pass  # older than the plan allows; what is stored stays usable
+    return saved
 
 
 def theta_day(client, symbol, day, max_dte=None):
