@@ -36,7 +36,7 @@ export async function explorerTab(ctx) {
   const scenario = () => ({ ...here(), trade_id: x.trade, legs: x.pending, slippage: state.slippage, commission: state.commission, margin_rate: ctx.marginRate(), days: x.days, iv_shift: x.shift / 100, width: x.width / 100 });
 
   // ---- trades bar
-  const bar = card(null, null, h("div", { class: "row" },
+  const bar = card([null, "Trade bar"], null, h("div", { class: "row" },
     field("Trade", select([["", "New trade"], ...trades.map(t => [t.id, `${t.name} · ${t.open_date} · ${t.status} · ${usd(t.pnl)}`])], x.trade ?? "", v => pick(v ? +v : null))),
     trade ? [h("button", { disabled: !trade.legs.length, onclick: () => { x.pending = []; add(trade.legs.map(l => ({ ...l, qty: -l.qty }))); } }, "Close all legs"),
       h("button", { onclick: act(async () => { if (confirm(`Undo the last change to “${trade.name}”, made on ${trade.last_date}?`)) { await api(`trades/${trade.id}/undo`, { method: "POST" }); await render(); } }) }, "Undo last change"),
@@ -180,7 +180,7 @@ export async function explorerTab(ctx) {
     const batches = [...new Set(trade.transactions.map(q => q.batch))].map(b => trade.transactions.filter(q => q.batch === b));
     const title = i => i ? `Adjustment ${i}` : "Opened";
     steps = batches.map((q, i) => ({ date: q[0].date, letter: i ? `A${i}` : "O", name: title(i) }));
-    top.push(card(trade.name, `Opened ${trade.open_date}, ${daysTo(trade.open_date, state.date)} days ago. ${trade.status === "closed" ? "Finished." : x.live.front ? `Next expiry ${x.live.front}, in ${daysTo(state.date, x.live.front)} days.` : ""}`,
+    top.push(card([trade.name, "Your trade"], `Opened ${trade.open_date}, ${daysTo(trade.open_date, state.date)} days ago. ${trade.status === "closed" ? "Finished." : x.live.front ? `Next expiry ${x.live.front}, in ${daysTo(state.date, x.live.front)} days.` : ""}`,
       h("div", { class: "tiles" }, tile("Total P&L", usd(trade.pnl), signClass(trade.pnl)), tile("Last step", step == null ? "–" : usd(step), signClass(step ?? 0)), tile("Realised", usd(trade.realized), signClass(trade.realized)), tile("Open", usd(trade.unrealized), signClass(trade.unrealized)), tile("Commissions", usd(trade.fees, 2)), tile(state.symbol, num(first.spot))),
       hist.length > 1 ? chart({ dates: true, zero: true, height: 200, yfmt: v => usd(v), label: "P&L of the trade", marks: steps, series: [{ name: "P&L", color: "var(--s1)", points: hist }] })
         : h("p", { class: "sub" }, "Press ▶ Play at the top to move forward. Pause when you want to adjust.")));
@@ -206,7 +206,7 @@ export async function explorerTab(ctx) {
     toast(got.days ? `${got.days} days of price history loaded.` : "No newer price history was found."); await render();
   }) }, bars.length ? "Update price history" : "Load price history");
   const last = bars.at(-1), behind = last && state.date.length === 10 && last[0] < state.date;
-  const price = card(`${state.symbol} price`, last ? `Daily candles up to ${last[0]}. Hollow green: closed above the open; solid red: below.${trade ? " Dashed lines: your strikes, green bought and red sold." : ""}` : "Daily candles need price history from Theta Data or Massive.",
+  const price = card([`${state.symbol} price`, "Price"], last ? `Daily candles up to ${last[0]}. Hollow green: closed above the open; solid red: below.${trade ? " Dashed lines: your strikes, green bought and red sold." : ""}` : "Daily candles need price history from Theta Data or Massive.",
     last ? [h("div", { class: "steps", style: "margin-bottom:8px" }, [["1M", 21], ["3M", 63], ["6M", 126], ["1Y", 252], ["2Y", 504]].map(([n, d]) => h("button", { class: (x.span ?? 63) === d ? "primary" : "", "aria-pressed": String((x.span ?? 63) === d), onclick: () => { x.span = d; render(); } }, n)), behind && loadBars),
       candles({ bars, height: trade ? 420 : 320, label: `${state.symbol} daily candles`, marks: steps.map(m => ({ ...m, date: m.date.slice(0, 10) })),
         levels: (trade?.legs ?? []).filter(l => l.type !== "S").map(l => ({ y: l.strike, label: `${l.qty > 0 ? "+" : "−"}${Math.abs(l.qty)} ${strikeText(l.strike)} ${l.type}`, color: l.qty > 0 ? "var(--good-text)" : "var(--bad-text)" })) })] : loadBars);

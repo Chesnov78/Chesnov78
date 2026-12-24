@@ -687,6 +687,18 @@ def test_price_file_with_highs_gives_bars(tmp_path):
     assert c.execute("SELECT high, low, close FROM bars").fetchone()[:] == (3, 1, 2)
 
 
+def test_every_panel_has_help():
+    import re
+    static = desktop.ROOT / "ots" / "static"
+    keys = set(re.findall(r'^  "([^"]+)": \["', (static / "help.js").read_text(encoding="utf-8"), re.M))
+    used = set()
+    for name in ("app", "explorer", "portfolio", "range", "calendar"):
+        text = (static / f"{name}.js").read_text(encoding="utf-8")
+        used |= set(re.findall(r'card\("([^"]+)"', text)) | set(re.findall(r'card\(\[.*?, "([^"]+)"\],', text))
+    assert used - keys == {"Something went wrong"}
+    assert keys - used == {"New trade", "Adjustment"}  # chosen by a condition
+
+
 # ---- API
 
 def test_api(dbfile, monkeypatch, con):

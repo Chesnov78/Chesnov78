@@ -112,3 +112,9 @@ details .scroll { max-height: 260px; }
 #play { min-width: 92px; }
 @media (min-width: 900px) { header { position: sticky; top: 0; z-index: 5; } }
 #toast { pointer-events: none; }
+.card { position: relative; } .card:has(> .q) > :is(h2, .sub, .row:first-of-type) { padding-right: 38px; }
+button.q { position: absolute; top: 12px; right: 12px; width: 26px; height: 26px; padding: 0; border-radius: 50%; font-size: 13px; font-weight: 700; line-height: 1; color: var(--ink-2); z-index: 1; }
+button.q:hover { color: #fff; background: var(--button); border-color: var(--s1); }
+dialog.help { width: min(640px, calc(100vw - 24px)); max-height: 85vh; overflow: auto; padding: 22px 26px 24px; color: var(--ink); background: var(--surface); border: 1px solid var(--s1); border-radius: 14px; box-shadow: 0 20px 60px rgba(0,0,0,.7); font-size: 15px; line-height: 1.5; }
+dialog.help::backdrop { background: rgba(4, 7, 12, .65); }
+.help h2 { font-size: 20px; padding-right: 36px; } .help h3 { font-size: 14px; margin: 16px 0 4px; color: var(--s1); } .help p { margin: 6px 0; } .help ul { margin: 0; padding-left: 20px; } .help li { margin: 5px 0; }

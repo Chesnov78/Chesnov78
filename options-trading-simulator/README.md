@@ -133,6 +133,9 @@ Files are CSV, optionally `.gz` or `.zip`. Column names are recognised automatic
 
 If a provider's columns are not recognised, add their names to `ALIASES` or `QUOTE_FIELDS` in `ots/importer.py`.
 
+The **?** on every panel explains, in Russian, what it shows, how to use it and where it can mislead. The texts are in
+`ots/static/help.js`.
+
 ## How it works
 
 - **Date control:** every screen shows the market as of the date at the top. Step it forward to see positions evolve.

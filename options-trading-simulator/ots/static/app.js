@@ -1,5 +1,6 @@
 import { h, num, pct, usd, compact, signClass, tile, table, chart, heatmap } from "./ui.js";
 import { explorerTab } from "./explorer.js";
+import { HELP, helpButton } from "./help.js";
 import { portfolioTab } from "./portfolio.js";
 import { rangeTab } from "./range.js";
 import { calendarTab, chartMarks, LEGEND } from "./calendar.js";
@@ -38,7 +39,11 @@ const exists = m => m != null && dates().includes(m.slice(0, 10)) && (m.length =
 const here = () => ({ symbol: state.symbol, date: state.date });
 const legText = l => l.type === "S" ? `${l.qty > 0 ? "+" : ""}${l.qty * 100} shares`
   : `${l.qty > 0 ? "+" : ""}${l.qty} ${l.expiry} ${num(l.strike, l.strike % 1 ? 2 : 0)} ${l.type === "C" ? "call" : "put"}`;
-const card = (title, sub, ...kids) => h("section", { class: "card" }, title && h("h2", {}, title), sub && h("p", { class: "sub" }, sub), ...kids);
+// `title` is a string, or [title, help key] where the title varies or is missing.
+const card = (named, sub, ...kids) => {
+  const [title, key] = Array.isArray(named) ? named : [named, named];
+  return h("section", { class: "card" }, HELP[key] && helpButton(key), title && h("h2", {}, title), sub && h("p", { class: "sub" }, sub), ...kids);
+};
 const field = (label, input) => h("label", {}, label, input);
 const numberInput = (value, onchange, attrs = {}) => h("input", { type: "number", value: value ?? "", onchange: e => onchange(e.target.value === "" ? null : +e.target.value), ...attrs });
 const select = (options, value, onchange) => {
@@ -116,7 +121,7 @@ $("play").addEventListener("click", () => play().catch(e => pause(e.message)));
 // Touching anything on the page means it is time to act.
 document.addEventListener("pointerdown", e => { if (playing && e.target.closest("button, input, select") && !e.target.closest(".player")) pause(); }, true);
 document.addEventListener("keydown", e => {
-  if (e.key !== " " || !state.symbol || e.target.closest("input, select, textarea, button, summary")) return;
+  if (e.key !== " " || document.querySelector("dialog[open]") || !state.symbol || e.target.closest("input, select, textarea, button, summary")) return;
   e.preventDefault(); $("play").click();
 });
 $("time").addEventListener("change", e => { state.date = day() + (e.target.value ? " " + e.target.value : ""); render(); });
@@ -266,17 +271,17 @@ function exposureCard(first) {
 }
 async function gammaTab() {
   const [g, map] = await Promise.all([api("gex", { ...here(), max_dte: state.maxDte }), api("exposure", { ...here(), metric: state.metric, max_dte: state.maxDte })]);
-  const filter = card(null, null, h("div", { class: "row" }, field("Expiries included", select([["", "All"], ["7", "Next 7 days"], ["30", "Next 30 days"], ["60", "Next 60 days"]], state.maxDte, v => { state.maxDte = v; render(); }))));
+  const filter = card([null, "Expiry filter"], null, h("div", { class: "row" }, field("Expiries included", select([["", "All"], ["7", "Next 7 days"], ["30", "Next 30 days"], ["60", "Next 60 days"]], state.maxDte, v => { state.maxDte = v; render(); }))));
   if (!g.strikes.length) return [filter, card("Gamma exposure", null, h("div", { class: "empty" }, "Gamma exposure needs open interest, and there is none for this selection."))];
   const refs = [{ x: g.spot, label: `Spot ${num(g.spot)}` }, ...(g.flip ? [{ x: g.flip, label: `Gamma flip ${num(g.flip)}` }] : [])];
   return [filter,
     card("Gamma exposure", "Dollars dealers would need to trade per 1% move, assuming they are long calls and short puts. That positioning is a convention, not something the data shows.", h("div", { class: "tiles" },
       tile("Net GEX per 1%", compact(g.net_gex)), tile("Regime", g.net_gex > 0 ? "Positive: dampens moves" : "Negative: amplifies moves"), tile("Gamma flip", num(g.flip)), tile("Call wall", num(g.call_wall)), tile("Put wall", num(g.put_wall)))),
     h("div", { class: "two" },
-      card("Net GEX by strike", null, chart({ bars: true, xname: "Strike", yfmt: compact, refs, series: [{ name: "Net GEX", color: COLORS[0], points: g.strikes.map(q => [q.strike, q.net]) }] })),
+      card("Net GEX by strike", "Strikes within 15% of spot.", chart({ bars: true, xname: "Strike", yfmt: compact, refs, series: [{ name: "Net GEX", color: COLORS[0], points: g.strikes.filter(q => Math.abs(q.strike / g.spot - 1) <= .15).map(q => [q.strike, q.net]) }] })),
       card("GEX profile", "Total exposure if spot moved to each price, holding IV fixed.", chart({ xname: "Spot", yfmt: compact, zero: true, refs, series: [{ name: "Net GEX", color: COLORS[0], points: g.profile }] }))),
     exposureCard(map),
-    g.today.length > 1 && card(`Net GEX through ${day()}`, "All expiries, with that morning's open interest.", chart({ dates: true, zero: true, yfmt: compact, height: 200, series: [{ name: "Net GEX", color: COLORS[0], points: g.today }] })),
+    g.today.length > 1 && card([`Net GEX through ${day()}`, "Net GEX through the day"], "All expiries, with that morning's open interest.", chart({ dates: true, zero: true, yfmt: compact, height: 200, series: [{ name: "Net GEX", color: COLORS[0], points: g.today }] })),
     card("Net GEX over time", "All expiries.", chart({ dates: true, zero: true, yfmt: compact, series: [{ name: "Net GEX", color: COLORS[0], points: g.history }] })),
   ].filter(Boolean);
 }
@@ -328,7 +333,7 @@ async function backtestTab() {
     h("h3", {}, "Margin in use"), chart({ dates: true, zero: true, height: 180, yfmt: v => usd(v), label: "Margin in use", series: runs.map(r => ({ name: r.name, color: COLORS[r.slot], points: r.dates.map((d, i) => [d, r.margin[i]]) })) }),
     h("button", { style: "margin-top:10px", onclick: () => { state.runs = []; render(); } }, "Clear results")));
   const skips = Object.entries(last.skipped);
-  out.push(card("Trades: " + last.name, skips.length ? "Entries skipped: " + skips.map(([k, v]) => `${k} (${v} days)`).join(", ") + "." : null,
+  out.push(card(["Trades: " + last.name, "Backtest trades"], skips.length ? "Entries skipped: " + skips.map(([k, v]) => `${k} (${v} days)`).join(", ") + "." : null,
     last.trades.length ? table(["Entry", "Exit", "Legs", "Reason", "Days", "Entry cost", "Margin", "P&L", "P&L / margin"], last.trades.map(t => [t.entry, t.exit, t.legs.map(legText).join(" / "), t.reason, t.days, usd(t.cost), usd(t.margin), h("td", { class: signClass(t.pnl) }, usd(t.pnl)), t.margin ? num(t.pnl / t.margin * 100, 1) + "%" : "–"]), 4) : h("div", { class: "empty" }, "No trades were opened.")));
   return out;
 }
