@@ -266,6 +266,7 @@ def test_launcher_runs_the_app_from_its_folder(tmp_path):
 def test_mac_app_is_signed(tmp_path):
     app = desktop.install(tmp_path)
     subprocess.run(["codesign", "--verify", app], check=True)
+    assert (app / "Contents" / "Resources" / "icon.icns").read_bytes()[:4] == b"icns"
 
 
 def test_window_server_starts(monkeypatch, dbfile):

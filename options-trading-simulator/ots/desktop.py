@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = "Options Simulator"
+ICON = ROOT / "assets" / "icon.icns"  # drawn in icon.svg
 
 
 def start_server():
@@ -28,6 +29,18 @@ def start_server():
     return server, f"http://127.0.0.1:{sock.getsockname()[1]}"
 
 
+def show_dock_icon():
+    """The window belongs to Python, so without this the Dock shows Python's icon."""
+    try:
+        from AppKit import NSApplication, NSImage
+        from PyObjCTools import AppHelper
+    except ImportError:
+        return
+    image = NSImage.alloc().initWithContentsOfFile_(str(ICON))
+    if image:
+        AppHelper.callAfter(lambda: NSApplication.sharedApplication().setApplicationIconImage_(image))
+
+
 def run():
     try:
         import webview
@@ -36,7 +49,7 @@ def run():
     server, url = start_server()
     webview.create_window("Options Trading Simulator", url, width=1560, height=980, min_size=(900, 600),
                           background_color="#0c1016")
-    webview.start()
+    webview.start(show_dock_icon if sys.platform == "darwin" else None)
     server.should_exit = True
 
 
@@ -84,9 +97,11 @@ def install(folder):
     with tempfile.TemporaryDirectory() as tmp:
         app = Path(tmp) / f"{NAME}.app"
         (app / "Contents" / "MacOS").mkdir(parents=True)
+        (app / "Contents" / "Resources").mkdir()
+        shutil.copyfile(ICON, app / "Contents" / "Resources" / "icon.icns")
         with open(app / "Contents" / "Info.plist", "wb") as f:
             why = "The simulator and its data are in this folder."
-            plistlib.dump({"CFBundleName": NAME, "CFBundleDisplayName": NAME, "CFBundleExecutable": "run",
+            plistlib.dump({"CFBundleName": NAME, "CFBundleDisplayName": NAME, "CFBundleExecutable": "run", "CFBundleIconFile": "icon",
                            "CFBundleIdentifier": "local.options-trading-simulator", "CFBundlePackageType": "APPL",
                            "CFBundleShortVersionString": "1.0", "LSUIElement": True,  # the window has its own Dock icon
                            "NSDesktopFolderUsageDescription": why, "NSDocumentsFolderUsageDescription": why,

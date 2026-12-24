@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#24406b"/><stop offset=".55" stop-color="#122036"/><stop offset="1" stop-color="#0a111d"/></linearGradient>
+    <linearGradient id="win" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4da3ff" stop-opacity=".55"/><stop offset="1" stop-color="#4da3ff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#3f97ff"/><stop offset="1" stop-color="#8fd0ff"/></linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".35"/><stop offset=".4" stop-color="#fff" stop-opacity=".04"/></linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000" flood-opacity=".4"/></filter>
+    <filter id="glow" x="-20%" y="-30%" width="140%" height="160%"><feGaussianBlur stdDeviation="16"/></filter>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)" filter="url(#shadow)"/>
+  <g clip-path="url(#tile)">
+    <!-- candles -->
+    <g stroke-linecap="round" stroke-width="16">
+      <path d="M262 500V772" stroke="#ff6b6b"/><rect x="226" y="560" width="72" height="150" rx="14" fill="#ff6b6b"/>
+      <path d="M429 430V742" stroke="#3fd68a"/><rect x="393" y="500" width="72" height="180" rx="14" fill="#3fd68a"/>
+      <path d="M596 340V640" stroke="#3fd68a"/><rect x="560" y="400" width="72" height="180" rx="14" fill="#3fd68a"/>
+      <path d="M763 236V540" stroke="#3fd68a"/><rect x="727" y="292" width="72" height="188" rx="14" fill="#3fd68a"/>
+    </g>
+    <!-- profit at expiry: flat loss, then a gain -->
+    <path d="M100 800H440L924 372V924H100Z" fill="url(#win)" opacity=".55"/>
+    <path d="M60 800H440L964 337" fill="none" stroke="#2f8dff" stroke-width="44" stroke-linejoin="round" filter="url(#glow)" opacity=".75"/>
+    <path d="M60 800H440L964 337" fill="none" stroke="#0d1728" stroke-width="66" stroke-linejoin="round" opacity=".55"/>
+    <path d="M60 800H440L964 337" fill="none" stroke="url(#line)" stroke-width="40" stroke-linejoin="round"/>
+    <circle cx="440" cy="800" r="40" fill="#fff"/><circle cx="440" cy="800" r="19" fill="#2f8dff"/>
+  </g>
+  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="url(#edge)" stroke-width="6"/>
+</svg>
