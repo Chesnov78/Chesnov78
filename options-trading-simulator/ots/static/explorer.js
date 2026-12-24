@@ -1,6 +1,6 @@
 // Explorer: one screen to build, test, adjust and replay a trade.
 import { daysTo } from "./calendar.js";
-import { h, num, pct, usd, signClass, tile, table, chart } from "./ui.js";
+import { h, num, pct, usd, signClass, tile, table, chart, candles } from "./ui.js";
 
 const COLORS = { expiry: "var(--s1)", today: "var(--s2)", scenario: "var(--s3)" };
 const GREEKS = [["delta", "Delta"], ["gamma", "Gamma"], ["theta", "Theta"], ["vega", "Vega"]];
@@ -8,12 +8,12 @@ const key = l => `${l.type}|${l.expiry ?? ""}|${l.strike ?? ""}`;
 const strikeText = k => num(k, k % 1 ? 2 : 0);
 
 /** state.x holds what belongs to this screen; ctx gives access to the shared shell. */
-export const fresh = () => ({ trade: null, pending: [], name: "Custom", expiry: null, days: 0, shift: 0, width: 12, greek: "delta", strategy: "bull_put_spread", dte: 45 });
+export const fresh = () => ({ trade: null, pending: [], name: "Custom", expiry: null, days: 0, shift: 0, width: 12, greek: "delta", span: 63, strategy: "bull_put_spread", dte: 45 });
 
 export async function explorerTab(ctx) {
   const { state, api, act, render, card, field, numberInput, select, toast, here } = ctx;
   const x = state.x ??= fresh();
-  const [trades, first] = await Promise.all([api("trades", here()), api("chain", { ...here(), expiry: x.expiry })]);
+  const [trades, bars, first] = await Promise.all([api("trades", here()), api(`bars/${encodeURIComponent(state.symbol)}`, { date: state.date, days: x.span ?? 63 }), api("chain", { ...here(), expiry: x.expiry })]);
   const chains = new Map([[first.expiry, first]]);
   const chainFor = async e => chains.get(e) ?? chains.set(e, await api("chain", { ...here(), expiry: e })).get(e);
   x.expiry = first.expiry;
@@ -172,15 +172,17 @@ export async function explorerTab(ctx) {
 
   // ---- the open trade: result so far, legs, and what was done when
   const top = [], log = [];
+  let steps = [];
   if (trade) {
     const hist = await api(`trades/${trade.id}/history`, { date: state.date });
     const estimated = trade.legs.some(l => l.source === "model" || l.source === "intrinsic");
     const at = new Map(hist), before = hist.at(-2)?.[1], step = before == null ? null : trade.pnl - before;
     const batches = [...new Set(trade.transactions.map(q => q.batch))].map(b => trade.transactions.filter(q => q.batch === b));
     const title = i => i ? `Adjustment ${i}` : "Opened";
+    steps = batches.map((q, i) => ({ date: q[0].date, letter: i ? `A${i}` : "O", name: title(i) }));
     top.push(card(trade.name, `Opened ${trade.open_date}, ${daysTo(trade.open_date, state.date)} days ago. ${trade.status === "closed" ? "Finished." : x.live.front ? `Next expiry ${x.live.front}, in ${daysTo(state.date, x.live.front)} days.` : ""}`,
       h("div", { class: "tiles" }, tile("Total P&L", usd(trade.pnl), signClass(trade.pnl)), tile("Last step", step == null ? "–" : usd(step), signClass(step ?? 0)), tile("Realised", usd(trade.realized), signClass(trade.realized)), tile("Open", usd(trade.unrealized), signClass(trade.unrealized)), tile("Commissions", usd(trade.fees, 2)), tile(state.symbol, num(first.spot))),
-      hist.length > 1 ? chart({ dates: true, zero: true, height: 200, yfmt: v => usd(v), label: "P&L of the trade", marks: batches.map((q, i) => ({ date: q[0].date, letter: i ? `A${i}` : "O", name: title(i) })), series: [{ name: "P&L", color: "var(--s1)", points: hist }] })
+      hist.length > 1 ? chart({ dates: true, zero: true, height: 200, yfmt: v => usd(v), label: "P&L of the trade", marks: steps, series: [{ name: "P&L", color: "var(--s1)", points: hist }] })
         : h("p", { class: "sub" }, "Press ▶ Play at the top to move forward. Pause when you want to adjust.")));
     if (trade.legs.length) top.push(card("Open legs", "Close or roll a leg here, or click prices in the chain. The change is executed at the prices of this date.",
       table(["Leg", "Qty", "Paid", "Now", "Delta", "ATRs away", "P&L", ""], trade.legs.map(l => [l.type === "S" ? "Shares ×100" : `${l.expiry} (${dte(l.expiry) ?? "–"}d) ${strikeText(l.strike)} ${l.type === "C" ? "call" : "put"}`,
@@ -198,8 +200,18 @@ export async function explorerTab(ctx) {
         h("td", { class: signClass(was ?? 0) }, usd(was)), h("td", { class: signClass(made ?? 0) }, usd(made)), usd(q.reduce((s, l) => s + l.fee, 0), 2)];
     }), 3)));
   }
+  // ---- the price itself, up to the date on screen
+  const loadBars = h("button", { onclick: act(async () => {
+    const got = await api(`bars/${encodeURIComponent(state.symbol)}`, { method: "POST" });
+    toast(got.days ? `${got.days} days of price history loaded.` : "No newer price history was found."); await render();
+  }) }, bars.length ? "Update price history" : "Load price history");
+  const last = bars.at(-1), behind = last && state.date.length === 10 && last[0] < state.date;
+  const price = card(`${state.symbol} price`, last ? `Daily candles up to ${last[0]}. Hollow green: closed above the open; solid red: below.${trade ? " Dashed lines: your strikes, green bought and red sold." : ""}` : "Daily candles need price history from Theta Data or Massive.",
+    last ? [h("div", { class: "steps", style: "margin-bottom:8px" }, [["1M", 21], ["3M", 63], ["6M", 126], ["1Y", 252], ["2Y", 504]].map(([n, d]) => h("button", { class: (x.span ?? 63) === d ? "primary" : "", "aria-pressed": String((x.span ?? 63) === d), onclick: () => { x.span = d; render(); } }, n)), behind && loadBars),
+      candles({ bars, height: trade ? 420 : 320, label: `${state.symbol} daily candles`, marks: steps.map(m => ({ ...m, date: m.date.slice(0, 10) })),
+        levels: (trade?.legs ?? []).filter(l => l.type !== "S").map(l => ({ y: l.strike, label: `${l.qty > 0 ? "+" : "−"}${Math.abs(l.qty)} ${strikeText(l.strike)} ${l.type}`, color: l.qty > 0 ? "var(--good-text)" : "var(--bad-text)" })) })] : loadBars);
   drawPending(null);
   await refresh();
-  return [bar, top.length > 0 && h("div", { class: "two" }, top), h("div", { class: "explorer" }, risk, h("div", { class: "stack" }, x.pending.length ? [ticket, chain] : [chain, ticket])), ...log,
+  return [bar, top.length ? h("div", { class: "two" }, price, h("div", { class: "stack" }, top)) : price, h("div", { class: "explorer" }, risk, h("div", { class: "stack" }, x.pending.length ? [ticket, chain] : [chain, ticket])), ...log,
     card("Price slices", "P&L, margin (Reg T) and Greeks if the price moves. Margin and Greeks are for the scenario set by the sliders.", below)].filter(Boolean);
 }

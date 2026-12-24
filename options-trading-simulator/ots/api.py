@@ -367,6 +367,14 @@ def price_range(symbol: str, date: str, days: int = Query(ranges.DAYS, ge=2, le=
     return ranges.analyze(Market(con, symbol), date, days, expiry)
 
 
+@app.get("/api/bars/{symbol}")
+def price_bars(symbol: str, date: str, days: int = Query(63, ge=2, le=1000), con=Depends(db)):
+    """Daily candles known at `date`: [date, open, high, low, close]."""
+    df = ranges.load(con, symbol, date).tail(days)
+    df["open"] = df["open"].fillna(df["close"])
+    return df[["date", "open", "high", "low", "close"]].values.tolist()
+
+
 @app.post("/api/bars/{symbol}")
 def load_bars(symbol: str, con=Depends(db)):
     """Fetch the daily highs and lows that ATR needs."""

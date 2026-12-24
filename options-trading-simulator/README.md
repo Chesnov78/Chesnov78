@@ -29,7 +29,9 @@ another port). With no data yet, choose **Load sample data** on the Data tab to 
    time next to the date, or step through snapshots with `◂` and `▸` (keys `,` and `.`).
 4. Or press **▶ Play** (space bar): the date runs forward and the P&L is redrawn at each step. Press **Pause**, or click
    anything on the page, when you want to adjust. Playing also pauses at the last step before a contract expires.
-5. Adjust: **Close** or **Roll** a leg, or click more prices. The graph shows the result before you execute it.
+5. The candle chart shows the price itself up to the date on screen, never later, with your strikes and adjustments on
+   it. Hover over a candle for its open, high, low and close.
+6. Adjust: **Close** or **Roll** a leg, or click more prices. The graph shows the result before you execute it.
    **Undo last change** takes back the latest execution. **What was done** lists every step and the P&L since.
 
 ## Portfolio

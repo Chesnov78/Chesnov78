@@ -367,6 +367,18 @@ def test_margin_of_a_spread_on_the_risk_graph(con):
     assert naked[0]["margin"] > naked[5]["margin"] > naked[-1]["margin"]  # a fall raises a short put's margin
 
 
+def test_candles_never_show_the_future(tmp_path, monkeypatch):
+    monkeypatch.setenv("OTS_DB", str(tmp_path / "c.db"))
+    c, api = connect(tmp_path / "c.db"), TestClient(__import__("ots.api", fromlist=["app"]).app)
+    days = [d.date().isoformat() for d in pd.bdate_range("2026-01-05", periods=10)]
+    ranges.save(c, "CNDL", [(d, 10 + i, 12 + i, 9 + i, 11 + i) for i, d in enumerate(days)])
+    get = lambda date, n=63: api.get("/api/bars/CNDL", params={"date": date, "days": n}).json()
+    assert get(days[4])[-1] == [days[4], 14, 16, 13, 15] and len(get(days[4])) == 5
+    assert get(days[4] + " 11:00")[-1][0] == days[3]  # that day's high and low are not known yet
+    assert [b[0] for b in get(days[9], 3)] == days[7:]
+    assert api.get("/api/bars/NONE", params={"date": days[0]}).json() == []
+
+
 # ---- whole portfolio
 
 @pytest.fixture()

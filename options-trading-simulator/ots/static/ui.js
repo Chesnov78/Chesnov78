@@ -157,6 +157,63 @@ export function chart({ series, dates = false, xfmt = v => num(v, 0), yfmt = v =
   return wrap;
 }
 
+/** Daily candles. bars: [[date, open, high, low, close]]; a day that closed higher is hollow.
+ * levels: [{y, label, color}] are drawn across and named on the right. Far ones are left out, so the candles stay readable.
+ * marks: as in chart(). */
+export function candles({ bars, levels = [], marks = [], height = 300, label = "Price" }) {
+  if (bars.length < 2) return h("div", { class: "empty" }, "Not enough data to draw this chart.");
+  let lo = Math.min(...bars.map(b => b[3])), hi = Math.max(...bars.map(b => b[2]));
+  const reach = hi - lo || hi * .02, near = levels.filter(l => l.y >= lo - reach && l.y <= hi + reach), far = levels.filter(l => !near.includes(l));
+  lo = Math.min(lo, ...near.map(l => l.y)); hi = Math.max(hi, ...near.map(l => l.y));
+  const pad = (hi - lo) * .05 || 1; lo -= pad; hi += pad;
+  const marked = new Map(), days = new Set(bars.map(b => b[0]));
+  for (const m of marks) if (days.has(m.date)) marked.set(m.date, [...marked.get(m.date) ?? [], m]);
+  const box = h("div", { class: "chart" }), tip = h("div", { class: "tip", hidden: true });
+  const color = b => b[4] >= b[1] ? "var(--good-text)" : "var(--bad-text)";
+  function draw(W) {
+    const L = 62, R = levels.length ? 96 : 14, T = 10, B = marked.size ? 42 : 26, H = height, step = (W - L - R) / bars.length, w = Math.max(1, Math.min(16, step * .65));
+    const px = i => L + step * (i + .5), py = y => T + (hi - y) / (hi - lo) * (H - T - B);
+    const svg = s("svg", { viewBox: `0 0 ${W} ${H}`, height: H, role: "img", "aria-label": label, tabindex: 0 });
+    for (const t of ticks(lo, hi, 6)) if (py(t) >= T && py(t) <= H - B) svg.append(s("line", { x1: L, x2: W - R, y1: py(t), y2: py(t), stroke: "var(--grid)" }), s("text", { x: L - 8, y: py(t) + 4, "text-anchor": "end" }, num(t, hi - lo < 10 ? 2 : 0)));
+    const n = Math.max(2, Math.min(bars.length, Math.floor((W - L - R) / 110)));
+    for (let i = 0; i < n; i++) { const k = Math.round(i * (bars.length - 1) / (n - 1)); svg.append(s("text", { x: px(k), y: H - 7, "text-anchor": i === n - 1 ? "end" : "middle" }, bars[k][0])); }
+    bars.forEach((b, i) => {
+      const x = px(i), top = py(Math.max(b[1], b[4])), size = Math.max(1, Math.abs(py(b[1]) - py(b[4]))), up = b[4] >= b[1];
+      svg.append(s("path", { d: `M${x},${py(b[2])}V${top}M${x},${top + size}V${py(b[3])}`, stroke: color(b), "stroke-width": 1 }),
+        s("rect", { x: x - w / 2, y: top, width: w, height: size, fill: up && w > 3 ? "none" : color(b), stroke: color(b), "stroke-width": w > 3 ? 1 : 0 }));
+      if (marked.has(b[0])) svg.append(s("text", { x, y: H - 25, "text-anchor": "middle", "font-size": 10, "font-weight": 700 }, marked.get(b[0]).map(m => m.letter).join(" ")));
+    });
+    let free = -99;  // names of levels close together are pushed down so that both can be read
+    for (const l of [...near].sort((a, b) => b.y - a.y)) {
+      const at = Math.max(py(l.y) + 4, free + 13); free = at;
+      svg.append(s("line", { x1: L, x2: W - R, y1: py(l.y), y2: py(l.y), stroke: l.color, "stroke-width": 1.5, "stroke-dasharray": "6 4" }), s("text", { x: W - R + 6, y: at, style: `fill:${l.color}` }, l.label));
+    }
+    const cross = s("line", { y1: T, y2: H - B, stroke: "var(--ink-2)", visibility: "hidden" });
+    svg.append(cross);
+    let at = bars.length - 1;
+    const show = i => {
+      at = Math.max(0, Math.min(bars.length - 1, i));
+      const b = bars[at], x = px(at), was = bars[at - 1]?.[4];
+      cross.setAttribute("x1", x); cross.setAttribute("x2", x); cross.setAttribute("visibility", "visible");
+      tip.hidden = false;
+      tip.replaceChildren(h("div", {}, b[0]), ...["Open", "High", "Low", "Close"].map((q, k) => h("div", {}, h("b", {}, num(b[k + 1])), q)),
+        was ? h("div", {}, h("b", { class: signClass(b[4] - was) }, pct(b[4] / was - 1, 2)), "Day") : "", ...(marked.get(b[0]) ?? []).map(m => h("div", {}, m.name)));
+      tip.style.left = x > W / 2 ? "auto" : x + 12 + "px"; tip.style.right = x > W / 2 ? W - x + 12 + "px" : "auto";
+    };
+    const hide = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
+    svg.addEventListener("pointermove", e => show(Math.floor((e.clientX - svg.getBoundingClientRect().left - L) / step)));
+    svg.addEventListener("pointerleave", hide);
+    svg.addEventListener("focus", () => svg.matches(":focus-visible") && show(at));
+    svg.addEventListener("blur", hide);
+    svg.addEventListener("keydown", e => { const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (d) { e.preventDefault(); show(at + d); } });
+    box.replaceChildren(svg, tip);
+  }
+  let width = 0;
+  new ResizeObserver(([e]) => { const w = Math.round(e.contentRect.width); if (w && w !== width) draw(width = w); }).observe(box);
+  return h("div", {}, box, far.length > 0 && h("p", { class: "sub", style: "margin:6px 0 0" }, `Too far from the price to draw: ${far.map(l => l.label).join(", ")}.`),
+    dataTable(["Date", "Open", "High", "Low", "Close"], () => [...bars].reverse().map(b => [b[0], ...b.slice(1).map(v => num(v))])));
+}
+
 // Low values sit close to the dark background, high ones stand out.
 const RAMP = ["#0e3d7e", "#0f4a96", "#1757ac", "#1b64be", "#2370cd", "#257de0", "#338ced", "#519ced", "#6aabf1", "#84b9f3", "#9dc8f7", "#b6d5f8", "#cce3fd"];
 export function heatmap(cols, rows, fmt) {
