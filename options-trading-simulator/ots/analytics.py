@@ -22,8 +22,8 @@ def with_time(df, moment):
 
 
 def load_day(con, symbol, date):
-    df = pd.read_sql_query("SELECT * FROM quotes WHERE symbol=? AND date=? ORDER BY expiry, strike, type",
-                           con, params=(symbol, date))
+    df = pd.read_sql_query("SELECT * FROM quotes INDEXED BY quotes_by_date WHERE symbol=? AND date=? "
+                           "ORDER BY expiry, strike, type", con, params=(symbol, date))
     numeric = ["bid", "ask", "mid", "volume", "oi", "provider_iv", "iv", "r", "q",
                "delta", "gamma", "theta", "vega"]
     df[numeric] = df[numeric].astype(float)

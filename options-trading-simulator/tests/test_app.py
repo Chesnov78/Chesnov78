@@ -761,6 +761,17 @@ def test_theta_download_matches_file_import_and_resumes(tmp_path, raw, con):
     assert tuple(c.execute(q, (days[5],)).fetchone()) == pytest.approx(tuple(con.execute(q, (days[5],)).fetchone()))
 
 
+def test_one_day_is_found_by_date_not_by_reading_every_quote(con):
+    """Left to itself SQLite reads all of a symbol's rows: half a second a step over a few years of SPXW."""
+    seen, date = [], con.execute("SELECT MAX(date) FROM daily").fetchone()[0]
+    con.set_trace_callback(seen.append)
+    df = analytics.load_day(con, "DEMO", date)
+    intraday._open_interest(con, "DEMO", date + " 10:00", df)
+    con.set_trace_callback(None)
+    plans = [con.execute("EXPLAIN QUERY PLAN " + q).fetchone()[3] for q in seen if "FROM quotes" in q]
+    assert len(df) and len(plans) == 2 and all("quotes_by_date (symbol=? AND date=?)" in p for p in plans)
+
+
 def test_theta_download_skips_holidays_with_overnight_quotes(tmp_path, raw, monkeypatch):
     c, days = connect(tmp_path / "x.db"), sorted(raw["quote_date"].unique())[:5]
     closes = {d: 100.0 for d in days[1:4] if d != days[2]}  # quotes on every day, no close on days[2]

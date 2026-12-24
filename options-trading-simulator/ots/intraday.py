@@ -51,7 +51,8 @@ def save(con, symbol, moment, quotes, spot=None, rate=0.04, max_dte=0):
 
 def _open_interest(con, symbol, moment, df):
     """That day's open interest, which is published before the market opens."""
-    rows = con.execute("SELECT expiry, strike, type, oi FROM quotes WHERE symbol=? AND date=?", (symbol, moment[:10]))
+    rows = con.execute("SELECT expiry, strike, type, oi FROM quotes INDEXED BY quotes_by_date "
+                       "WHERE symbol=? AND date=?", (symbol, moment[:10]))
     oi = {(r["expiry"], r["strike"], r["type"]): r["oi"] for r in rows}
     return np.array([oi.get(k) for k in zip(df["expiry"], df["strike"], df["type"])], dtype=float)
 
