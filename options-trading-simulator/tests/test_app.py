@@ -761,6 +761,17 @@ def test_theta_download_matches_file_import_and_resumes(tmp_path, raw, con):
     assert tuple(c.execute(q, (days[5],)).fetchone()) == pytest.approx(tuple(con.execute(q, (days[5],)).fetchone()))
 
 
+def test_theta_download_skips_holidays_with_overnight_quotes(tmp_path, raw, monkeypatch):
+    c, days = connect(tmp_path / "x.db"), sorted(raw["quote_date"].unique())[:5]
+    closes = {d: 100.0 for d in days[1:4] if d != days[2]}  # quotes on every day, no close on days[2]
+    monkeypatch.setattr(providers, "theta_closes", lambda *a: closes)
+    r = providers.download_theta(c, "demo", dt.date.fromisoformat(days[0]), dt.date.fromisoformat(days[4]),
+                                 client=FakeTheta(raw[raw["quote_date"].isin(days)]))
+    # Days before the first and after the last known close are kept: there the price may only be out of the plan.
+    assert [d for (d,) in c.execute("SELECT date FROM daily ORDER BY 1")] == [d for d in days if d != days[2]]
+    assert r["days"] == 4
+
+
 class FakeIntraday(FakeTheta):
     """Adds half-hourly quotes: the day's chain, dearer by a cent at each step."""
     closes = {}

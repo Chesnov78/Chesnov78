@@ -362,6 +362,9 @@ def download_theta(con, symbol, start, end, max_dte=90, rate=0.04, progress=lamb
             result["warnings"].append("Stopped. Start again to continue from here.")
             break
         progress(i, len(days), day.isoformat())
+        # Index options also trade overnight, holidays included. A day without a close of its own was not a session.
+        if closes and min(closes) < day.isoformat() < max(closes) and day.isoformat() not in closes:
+            continue
         df = theta_day(client, symbol, day, max_dte)
         if df is None:
             continue
